@@ -43,10 +43,14 @@ export function buildWindowsPromptSection(facts: HostFacts, shellMode: ShellMode
 					? "Shell mode: no shell tool is active in this session."
 					: "Two shells are available — pick deliberately:";
 
+	const bashUnavailable = facts.bashKind === "unavailable";
+
 	const shellLines: string[] = [];
 	if (shellMode !== "pwsh-only") {
 		shellLines.push(
-			`- \`bash\` = ${facts.bashKind}. POSIX coreutils (ls, grep, sed, awk, find, xargs) work; \`C:/dev/proj\` and \`/c/dev/proj\` both resolve.`,
+			bashUnavailable
+				? "- `bash` = unavailable (no working Git bash on this host; the System32 WSL stub exits non-zero). Coreutils and `C:/x` path translation are NOT available — run shell work through the `powershell` tool."
+				: `- \`bash\` = ${facts.bashKind}. POSIX coreutils (ls, grep, sed, awk, find, xargs) work; \`C:/dev/proj\` and \`/c/dev/proj\` both resolve.`,
 		);
 	}
 	if (shellMode !== "bash-only") {
@@ -65,7 +69,9 @@ export function buildWindowsPromptSection(facts: HostFacts, shellMode: ShellMode
 		);
 	} else if (shellMode === "bash-only") {
 		portability.push(
-			"- POSIX coreutils (`ls`, `grep`, `sed`, `awk`, `find`, `xargs`) work; `sed -i 's/\\r$//' <file>` fixes CRLF scripts before running them.",
+			bashUnavailable
+				? "- No working bash: coreutils are unavailable; use PowerShell-side or native Windows equivalents for file and search work."
+				: "- POSIX coreutils (`ls`, `grep`, `sed`, `awk`, `find`, `xargs`) work; `sed -i 's/\\r$//' <file>` fixes CRLF scripts before running them.",
 		);
 	} else {
 		portability.push(

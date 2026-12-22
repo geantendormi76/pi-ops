@@ -1,4 +1,5 @@
 // Guard regression tests. Run: node test/guard.test.mjs
+import assert from "node:assert/strict";
 import os from "node:os";
 import { createPiJiti, REPO_ROOT, repoPath } from "./_loader.mjs";
 
@@ -63,6 +64,36 @@ const cases = [
 	["ps posix home blocked", "ps", "Set-Location /home/test/proj", "block", homePosix],
 	["ps make blocked", "ps", "make build", "block", "toolchain"],
 	["ps docker blocked", "ps", "docker ps", "block", "Docker"],
+	// Phase 2: lexer-based $VAR rules (no false blocks on quotes/builtins/assignments).
+	["ps single-quoted var allowed", "ps", "Write-Output '$FOO'", "allow", ""],
+	["ps single-quoted regex allowed", "ps", "'foo$BAR'", "allow", ""],
+	["ps assigned var allowed", "ps", "$MAX_RETRIES = 3; Write-Output $MAX_RETRIES", "allow", ""],
+	["ps builtin LASTEXITCODE allowed", "ps", "if ($LASTEXITCODE -ne 0) { exit 1 }", "allow", ""],
+	["ps builtin PID allowed", "ps", "Write-Output $PID", "allow", ""],
+	["ps builtin IsWindows allowed", "ps", "if ($IsWindows) { Write-Host ok }", "allow", ""],
+	["ps double-quoted undefined var blocked", "ps", 'Write-Output "$FOO_BAR"', "block", "$env:FOO_BAR"],
+	["ps here-string allowed", "ps", "$text = @'\napt-get install jq\nrm -rf /\n'@", "allow", ""],
+	["ps line comment allowed", "ps", "# apt-get install jq", "allow", ""],
+	["ps block comment allowed", "ps", "<# systemctl restart x #>", "allow", ""],
+	["ps scriptblock lookup allowed", "ps", "Get-ChildItem | ForEach-Object { Select-String foo }", "allow", ""],
+	["ps scriptblock apt blocked", "ps", "{ apt-get install jq }", "block", "winget"],
+	// Phase 2: Windows-native irreversible-command layer.
+	["ps remove drive root blocked", "ps", "Remove-Item -Recurse -Force C:\\", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps remove home blocked", "ps", "Remove-Item -Recurse -Force $HOME", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps remove cwd blocked", "ps", "Remove-Item -Recurse -Force .", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps remove git blocked", "ps", "Remove-Item -Recurse -Force .git", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps remove dist allowed", "ps", "Remove-Item -Recurse -Force ./dist", "allow", ""],
+	["ps remove node_modules allowed", "ps", "Remove-Item -Recurse -Force node_modules", "allow", ""],
+	["ps remove subpath allowed", "ps", "Remove-Item -Recurse -Force C:\\temp\\build", "allow", ""],
+	["ps format-volume blocked", "ps", "Format-Volume -DriveLetter C", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps vssadmin blocked", "ps", "vssadmin delete shadows /all", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps diskpart blocked", "ps", "diskpart", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps git reset hard blocked", "ps", "git reset --hard HEAD~1", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps git clean blocked", "ps", "git clean -fdx", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps git push force blocked", "ps", "git push --force origin main", "block", "PI_OPS_ALLOW_DESTRUCTIVE"],
+	["ps git force-with-lease allowed", "ps", "git push --force-with-lease origin feat", "allow", ""],
+	["ps git reset soft allowed", "ps", "git reset --soft HEAD~1", "allow", ""],
+	["ps destructive bypass", "ps", "git reset --hard HEAD~1", "allow", "", { allowDestructive: true }],
 ];
 
 let failed = 0;
@@ -98,5 +129,25 @@ if (word !== "git") {
 	console.error(`FAIL commandWord: ${word}`);
 }
 
-console.log(failed === 0 ? `PASS all ${cases.length + 3} guard checks` : `${failed} FAILED`);
+// --- lexer unit checks ----------------------------------------------------
+let extraChecks = 0;
+{
+	extraChecks += 2;
+	const { lexPowerShell } = await jiti.import(repoPath("src", "guard-ps-lexer.ts"));
+	const lex = lexPowerShell("$MAX_RETRIES = 3; Write-Output $MAX_RETRIES");
+	assert.equal(lex.segments.length, 2, `expected 2 segments, got ${lex.segments.length}`);
+	assert.ok(lex.assignedVars.has("MAX_RETRIES"), "assignments must be collected uppercased");
+	assert.deepEqual(lex.segments[1].assignedVars, ["MAX_RETRIES"], "later segments must see prior assignments");
+	const quoted = lexPowerShell(`Write-Output '$FOO' # $COMMENTED`);
+	assert.ok(
+		!quoted.segments.some((segment) => segment.expandableText.includes("$FOO")),
+		"single-quoted text must not be expandable",
+	);
+	assert.ok(
+		!quoted.segments.some((segment) => segment.expandableText.includes("$COMMENTED")),
+		"comments must not be expandable",
+	);
+}
+
+console.log(failed === 0 ? `PASS all ${cases.length + 3 + extraChecks} guard checks` : `${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);

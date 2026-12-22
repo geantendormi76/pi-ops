@@ -155,6 +155,18 @@ const FACTS_STUB = `export async function probeHost() { return ${JSON.stringify(
 	assert.match(section, /- `powershell` = /, "dual must keep the powershell line");
 }
 
+// dual with an unavailable bash probe (WSL stub, no Git bash): the prompt must
+// not claim POSIX coreutils work; it must state bash is unavailable.
+{
+	const unavailableFacts = JSON.stringify({ ...baseFacts, bashKind: "unavailable", bashVersion: "" });
+	const section = await runStubbedScenario(
+		`export async function probeHost() { return ${unavailableFacts}; }\nexport function formatFacts() { return "fmt"; }\n`,
+		["read", "bash", "powershell", "edit", "write"],
+	);
+	assert.ok(!section.includes("POSIX coreutils"), "dual + unavailable bash must not claim POSIX coreutils");
+	assert.match(section, /- `bash` = unavailable/, "dual must state bash is unavailable");
+}
+
 // bash-only: no powershell tool suggestion.
 {
 	const section = await runStubbedScenario(FACTS_STUB, ["read", "bash", "edit", "write"]);
