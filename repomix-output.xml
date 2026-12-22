@@ -1,0 +1,2730 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+src/
+  tools/
+    diff-core.ts
+    diff.ts
+    docx-core.ts
+    docx.ts
+    exec.ts
+    pdf-core.ts
+    pdf.ts
+    read-many.ts
+    table-core.ts
+    table.ts
+    text.ts
+    win-env.ts
+  guard.ts
+  index.ts
+  probe.ts
+  prompt.ts
+test/
+  fixtures/
+    not-a-doc.docx
+    sample.docx
+    sample.pdf
+  guard.test.mjs
+  make-fixtures.mjs
+  parity.test.mjs
+  smoke.test.mjs
+  tools.test.mjs
+.gitignore
+LICENSE
+package.json
+README.md
+tsconfig.json
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/tools/exec.ts">
+import { execFile } from "node:child_process";
+
+export interface ExecResult {
+	stdout: string;
+	stderr: string;
+	code: number;
+}
+
+/**
+ * Run a binary with argv (never a shell string), UTF-8 output, bounded buffer.
+ * Resolves instead of rejecting so callers can fall back to another backend.
+ */
+export function execFileText(cmd: string, args: string[], timeout = 30_000): Promise<ExecResult> {
+	return new Promise((resolve) => {
+		execFile(cmd, args, { timeout, windowsHide: true, encoding: "utf8", maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+			const raw = (error as { code?: unknown } | null)?.code;
+			const code = typeof raw === "number" ? raw : error ? 1 : 0;
+			resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), code });
+		});
+	});
+}
+
+export async function commandExists(cmd: string): Promise<boolean> {
+	const result = await execFileText(process.platform === "win32" ? "where.exe" : "which", [cmd], 10_000);
+	return result.code === 0 && Boolean(result.stdout.trim());
+}
+</file>
+
+<file path="src/tools/table-core.ts">
+/**
+ * CSV/TSV reading: BOM-aware decoding plus a strict RFC 4180 parser and row paging.
+ * Excel on this host exports UTF-16LE and ANSI/GBK by default, so decode problems are
+ * reported instead of being papered over with replacement characters.
+ */
+
+export type Encoding = "utf-8" | "utf-16le" | "utf-16be";
+
+export interface DecodedText {
+	text: string;
+	encoding: Encoding;
+	hadBom: boolean;
+	/** Share of U+FFFD characters — high values mean the bytes are not UTF-8 (likely GBK). */
+	replacementRatio: number;
+}
+
+/** Decode by BOM, defaulting to UTF-8, and measure how much of it failed to decode. */
+export function decodeText(buffer: Buffer): DecodedText {
+	let encoding: Encoding = "utf-8";
+	let hadBom = false;
+	let body = buffer;
+	if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+		hadBom = true;
+		body = buffer.subarray(3);
+	} else if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+		hadBom = true;
+		encoding = "utf-16le";
+		body = buffer.subarray(2);
+	} else if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+		hadBom = true;
+		encoding = "utf-16be";
+		const swapped = Buffer.from(body.subarray(2));
+		swapped.swap16();
+		body = swapped;
+	}
+	const text = body.toString(encoding === "utf-16be" ? "utf16le" : encoding);
+	const replacementRatio = text ? (text.match(/\uFFFD/g)?.length ?? 0) / text.length : 0;
+	return { text, encoding, hadBom, replacementRatio };
+}
+
+/** Split delimited text into records, honouring quotes, escaped quotes and embedded newlines. */
+export function parseDelimited(text: string, delimiter: string): string[][] {
+	const records: string[][] = [];
+	let cells: string[] = [];
+	let cell = "";
+	let quoted = false;
+	let index = 0;
+	while (index < text.length) {
+		const char = text[index];
+		if (quoted) {
+			if (char === '"') {
+				if (text[index + 1] === '"') {
+					cell += '"';
+					index += 2;
+					continue;
+				}
+				quoted = false;
+				index++;
+				continue;
+			}
+			cell += char;
+			index++;
+			continue;
+		}
+		if (char === '"' && cell === "") {
+			quoted = true;
+			index++;
+			continue;
+		}
+		if (char === delimiter) {
+			cells.push(cell);
+			cell = "";
+			index++;
+			continue;
+		}
+		if (char === "\r" && text[index + 1] === "\n") {
+			cells.push(cell);
+			records.push(cells);
+			cells = [];
+			cell = "";
+			index += 2;
+			continue;
+		}
+		if (char === "\n") {
+			cells.push(cell);
+			records.push(cells);
+			cells = [];
+			cell = "";
+			index++;
+			continue;
+		}
+		cell += char;
+		index++;
+	}
+	if (cell !== "" || cells.length) {
+		cells.push(cell);
+		records.push(cells);
+	}
+	return records.filter((record) => record.length > 1 || record[0] !== "");
+}
+
+export interface TablePage {
+	columns?: string[];
+	rows: Array<{ row: number; cells: string[] }>;
+	total: number;
+	offset: number;
+	limit: number;
+	nextOffset?: number;
+}
+
+/** Page data rows (1-based, header excluded) out of a parsed table. */
+export function pageTable(records: string[][], hasHeader: boolean, offset: number, limit: number): TablePage {
+	const columns = hasHeader ? records[0] : undefined;
+	const data = hasHeader ? records.slice(1) : records;
+	const start = Math.max(1, Math.floor(offset));
+	const size = Math.max(1, Math.floor(limit));
+	const slice = data.slice(start - 1, start - 1 + size);
+	const nextOffset = start - 1 + slice.length < data.length ? start + slice.length : undefined;
+	return {
+		columns,
+		rows: slice.map((cells, index) => ({ row: start + index, cells })),
+		total: data.length,
+		offset: start,
+		limit: size,
+		nextOffset,
+	};
+}
+
+/** Render a page as a pipe table with cells escaped for one-line rows. */
+export function renderTable(page: TablePage): string {
+	const width = Math.max(page.columns?.length ?? 0, ...page.rows.map((row) => row.cells.length), 1);
+	const escape = (value: string) => value.replace(/\r?\n/g, "\\n").replace(/\|/g, "\\|").trim();
+	const lines: string[] = [];
+	if (page.columns) {
+		const header = Array.from({ length: width }, (_, i) => escape(page.columns![i] ?? ""));
+		lines.push(`| row | ${header.join(" | ")} |`, `|---|${header.map(() => "---").join("|")}|`);
+	}
+	for (const row of page.rows) {
+		const cells = Array.from({ length: width }, (_, i) => escape(row.cells[i] ?? ""));
+		lines.push(`| ${row.row} | ${cells.join(" | ")} |`);
+	}
+	return lines.join("\n");
+}
+</file>
+
+<file path="src/tools/table.ts">
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { clip } from "./text.ts";
+import { decodeText, pageTable, parseDelimited, renderTable } from "./table-core.ts";
+
+const DEFAULT_ROWS = 200;
+const MAX_ROWS_PER_CALL = 1000;
+const MAX_TABLE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_CHARS = 40_000;
+
+export function registerReadTable(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "read_table",
+		label: "Read CSV/TSV",
+		description:
+			"Read a .csv/.tsv file as rows: BOM-aware decoding (UTF-8, UTF-16LE/BE), RFC 4180 quoting with embedded newlines, optional header row, and row paging (offset/limit, default 1/200, max 1000). Excel exports here are often UTF-16 or ANSI, so undecodable bytes are reported instead of silently mangled.",
+		promptSnippet: "Read CSV/TSV rows with header and paging",
+		promptGuidelines: [
+			"Use read_table for CSV/TSV instead of `Get-Content` or `cat`: it handles BOMs, quoting, and paging.",
+			"ANSI/GBK files cannot be decoded here — if the tool reports replacement characters, re-export as UTF-8 CSV or read it through `powershell -Command \"Get-Content -Encoding Default\"`.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the .csv/.tsv file" }),
+			format: Type.Optional(Type.String({ description: 'Delimiter: "csv" (default), "tsv", or one literal character' })),
+			has_header: Type.Optional(Type.Boolean({ description: "Treat the first record as column names (default true)" })),
+			offset: Type.Optional(Type.Number({ description: "First data row, 1-based, header excluded (default 1)" })),
+			limit: Type.Optional(Type.Number({ description: `Rows to return, 1-${MAX_ROWS_PER_CALL} (default ${DEFAULT_ROWS})` })),
+			max_chars: Type.Optional(Type.Number({ description: `Output budget (default ${DEFAULT_MAX_CHARS})` })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const cwd = ctx.cwd ?? process.cwd();
+			const resolved = path.isAbsolute(params.path) ? params.path : path.resolve(cwd, params.path);
+			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? DEFAULT_MAX_CHARS));
+
+			let buffer: Buffer;
+			try {
+				const info = await stat(resolved);
+				if (info.isDirectory()) {
+					return { content: [{ type: "text" as const, text: `${params.path}: is a directory — use ls or find.` }], details: { error: "EISDIR" } };
+				}
+				if (info.size > MAX_TABLE_BYTES) {
+					return {
+						content: [{ type: "text" as const, text: `${params.path}: ${(info.size / 1024 / 1024).toFixed(1)} MiB exceeds the ${MAX_TABLE_BYTES / 1024 / 1024} MiB table limit.` }],
+						details: { error: "too-large", bytes: info.size },
+					};
+				}
+				buffer = await readFile(resolved);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+				return { content: [{ type: "text" as const, text: `${params.path}: ${code === "ENOENT" ? "NOT FOUND" : `read failed (${code})`}` }], details: { error: code } };
+			}
+
+			const decoded = decodeText(buffer);
+			const format = (params.format ?? "").toLowerCase();
+			const delimiter = format === "tsv" || (!format && /\.tsv$/i.test(resolved)) ? "\t" : format && format !== "csv" ? params.format! : ",";
+			const records = parseDelimited(decoded.text, delimiter);
+			if (!records.length) {
+				return { content: [{ type: "text" as const, text: `${params.path}: no records (empty file or header only).` }], details: { total: 0 } };
+			}
+
+			const page = pageTable(records, params.has_header !== false, params.offset ?? 1, Math.min(MAX_ROWS_PER_CALL, params.limit ?? DEFAULT_ROWS));
+			const body = renderTable(page);
+			const clipped = clip(body, maxChars);
+			const rangeLabel = page.rows.length ? `rows ${page.rows[0].row}–${page.rows[page.rows.length - 1].row}` : "no rows";
+			const header = [
+				`${params.path} — table, ${rangeLabel} of ${page.total} data rows${page.nextOffset ? `, nextOffset ${page.nextOffset}` : ""}`,
+				`encoding ${decoded.encoding}${decoded.hadBom ? " (BOM)" : ""}, delimiter ${JSON.stringify(delimiter)}, ${page.columns ? `${page.columns.length} columns` : "no header"}`,
+			].join(" | ");
+
+			const warnings: string[] = [];
+			if (decoded.replacementRatio > 0.002) {
+				warnings.push(`[warn] ${(decoded.replacementRatio * 100).toFixed(1)}% of characters failed to decode as ${decoded.encoding} — the file is probably ANSI/GBK. Re-export as UTF-8 or read it via powershell \`Get-Content -Encoding Default\`.`);
+			}
+			if (decoded.text.includes("\u0000")) warnings.push("[warn] NUL bytes present — this may be a binary or UTF-16 file without a BOM.");
+
+			const parts = [header, "", clipped.text, ...(warnings.length ? ["", ...warnings] : [])];
+			return {
+				content: [{ type: "text" as const, text: parts.join("\n") }],
+				details: {
+					total: page.total,
+					offset: page.offset,
+					rows: page.rows.length,
+					nextOffset: page.nextOffset,
+					columns: page.columns?.length ?? 0,
+					encoding: decoded.encoding,
+					truncated: clipped.truncated,
+				},
+			};
+		},
+	});
+}
+</file>
+
+<file path="src/tools/text.ts">
+/** Shared output budgeting for the ops tools. */
+
+export interface Clipped {
+	text: string;
+	truncated: boolean;
+	originalChars: number;
+}
+
+/** Cut text to `maxChars`, appending a marker the model can act on. */
+export function clip(text: string, maxChars: number): Clipped {
+	const originalChars = text.length;
+	if (originalChars <= maxChars) return { text, truncated: false, originalChars };
+	const head = Math.max(1, Math.floor(maxChars * 0.75));
+	const tail = Math.max(1, maxChars - head);
+	return {
+		text: `${text.slice(0, head)}\n\n... [${originalChars - maxChars} characters cut — narrow the request (pages/offset/max_chars) for the rest] ...\n\n${text.slice(-tail)}`,
+		truncated: true,
+		originalChars,
+	};
+}
+
+/** Count how much of a string is replacement/control junk (a sign of a broken text backend). */
+export function junkRatio(text: string): number {
+	if (!text) return 0;
+	let junk = 0;
+	for (const ch of text) {
+		const code = ch.codePointAt(0) ?? 0;
+		if (ch === "\uFFFD" || (code < 9 && code !== 0) || code === 0) junk++;
+	}
+	return junk / text.length;
+}
+</file>
+
+<file path="src/tools/win-env.ts">
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { formatFacts, type HostFacts } from "../probe.ts";
+
+/** `win_env`: one cheap call that answers "what does this machine actually have?". */
+export function registerWinEnv(pi: ExtensionAPI, getFacts: (refresh?: boolean) => Promise<HostFacts>): void {
+	pi.registerTool({
+		name: "win_env",
+		label: "Windows environment",
+		description:
+			"Report this Windows host's real capabilities: OS build, locale/code page, both shells (bash flavour + pwsh version), which CLIs exist with versions, which are broken stubs, and available drives. Use it instead of guessing or probing with ad-hoc commands (ver, uname, Get-ComputerInfo, where, which).",
+		promptSnippet: "Report Windows host facts (shells, tool versions, missing tools)",
+		promptGuidelines: [
+			"Call win_env before writing a command whose availability you are unsure about — one call beats a failed command plus a retry.",
+			"win_env is cheap and cached; pass refresh=true only after installing software.",
+		],
+		parameters: Type.Object({
+			refresh: Type.Optional(Type.Boolean({ description: "Re-probe instead of using the cached snapshot" })),
+		}),
+		async execute(_toolCallId, params) {
+			const facts = await getFacts(params.refresh === true);
+			const absentCritical = ["git", "node", "rg"].filter((name) => !facts.tools[name]);
+			const notes: string[] = [];
+			if (facts.stubs.length) notes.push(`Broken stubs (present but exit non-zero): ${facts.stubs.join(", ")} — use the substitutes from the prompt, not these.`);
+			if (absentCritical.length) notes.push(`Missing essentials: ${absentCritical.join(", ")} — check before assuming a build step works.`);
+			if (facts.pwshVersion) notes.push("Use the powershell tool for services, registry, tasks, ACLs and any Windows-native .exe.");
+			const text = [formatFacts(facts), "", notes.join("\n"), `Probed ${facts.probedAt}`].filter((part) => part !== "").join("\n");
+			return { content: [{ type: "text" as const, text }], details: { facts } };
+		},
+	});
+}
+</file>
+
+<file path="src/guard.ts">
+import type { HostFacts } from "./probe.ts";
+
+export type GuardDecision = { kind: "allow" } | { kind: "rewrite"; command: string; note: string } | { kind: "block"; reason: string };
+
+const ALLOW: GuardDecision = { kind: "allow" };
+
+const PKG_MANAGERS = new Set(["apt", "apt-get", "aptitude", "apt-cache", "dpkg", "yum", "dnf", "pacman", "zypper", "apk", "brew", "snap"]);
+const SERVICE_TOOLS = new Set(["systemctl", "journalctl", "service", "update-rc.d", "rc-service", "systemd-analyze", "loginctl"]);
+const PYTHON_TOOLS = new Set(["python", "python3", "pip", "pip3", "poetry", "pyenv", "virtualenv", "conda", "py"]);
+const OPENERS = new Set(["xdg-open", "gnome-open", "kde-open", "open", "gio"]);
+const PATH_CONSUMERS = new Set(["cd", "ls", "cat", "cp", "mv", "rm", "mkdir", "tar", "unzip", "git", "node", "npm", "npx", "code", "notepad", "uv", "rg"]);
+const WRAPPERS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "builtin", "&"]);
+
+/** Split a shell command line into simple commands, respecting quotes. */
+export function splitSegments(command: string): string[] {
+	const out: string[] = [];
+	let buf = "";
+	let quote: string | null = null;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote) {
+			buf += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			buf += ch;
+			continue;
+		}
+		if (ch === "\\") {
+			buf += ch + (command[i + 1] ?? "");
+			i++;
+			continue;
+		}
+		if (";&|\n()".includes(ch)) {
+			out.push(buf);
+			buf = "";
+			continue;
+		}
+		buf += ch;
+	}
+	out.push(buf);
+	return out.map((segment) => segment.trim()).filter(Boolean);
+}
+
+/** Strip env assignments and wrappers; return the command word and the argument text. */
+export function commandWord(segment: string): { word: string; args: string } {
+	let rest = segment.trim();
+	for (let guard = 0; guard < 8; guard++) {
+		const assignment = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S*)\s*/);
+		if (assignment) {
+			rest = rest.slice(assignment[0].length);
+			continue;
+		}
+		const first = rest.match(/^([A-Za-z_.\\/&][^\s]*)\s*/);
+		if (first && WRAPPERS.has(first[1])) {
+			rest = rest.slice(first[0].length);
+			continue;
+		}
+		break;
+	}
+	const match = rest.match(/^([^\s;|&]+)\s*([\s\S]*)$/);
+	if (!match) return { word: "", args: "" };
+	return { word: match[1], args: match[2] ?? "" };
+}
+
+function baseName(word: string): string {
+	return word.replace(/\\/g, "/").split("/").pop() ?? word;
+}
+
+function isAbsent(facts: HostFacts, name: string): boolean {
+	return !facts.tools[name] && facts.missing.includes(name);
+}
+
+/** Inspect a bash command against this host's facts. Pure: no I/O, no side effects. */
+export function inspectBash(command: string, facts: HostFacts): GuardDecision {
+	if (!command.trim()) return ALLOW;
+	// `sudo` is meaningless here: drop it and let the rest of the rules judge the command.
+	const stripped = command.replace(/(^|[;&|\n]\s*)sudo(\s+-[A-Za-z-]+)*\s+/g, "$1");
+	let rewritten = stripped;
+	let note = stripped === command ? "" : "sudo 已移除：本机没有提权模型，bash 直接以当前用户身份运行。";
+
+	for (const segment of splitSegments(stripped)) {
+		const { word, args } = commandWord(segment);
+		if (!word) continue;
+		const cmd = baseName(word).toLowerCase();
+
+		if (cmd === "sudo") continue;
+
+		if (PKG_MANAGERS.has(cmd)) {
+			return {
+				kind: "block",
+				reason:
+					`\`${cmd}\` does not exist on this Windows host. ` +
+					`Install software with winget: \`winget search <name>\` then \`winget install --id <PackageId> -e --accept-source-agreements\`. ` +
+					`Python packages: \`uv pip install <pkg>\`. Node: \`npm i -g <pkg>\`. Already on PATH: rg, fd, jq, curl, git, gh, uv.`,
+			};
+		}
+
+		if (SERVICE_TOOLS.has(cmd)) {
+			return {
+				kind: "block",
+				reason:
+					`No systemd on Windows (\`${cmd}\` is unavailable). Use the \`powershell\` tool instead: ` +
+					`\`Get-Service <name>\`, \`Start-Service <name>\`, \`Stop-Service <name>\`, \`Get-Service | Where-Object Status -eq Running\`, or \`sc.exe query\`.`,
+			};
+		}
+
+		if (PYTHON_TOOLS.has(cmd)) {
+			const broken = facts.stubs.includes("python") || facts.stubs.includes("python3") || isAbsent(facts, "python");
+			if (broken && cmd !== "uv") {
+				return {
+					kind: "block",
+					reason:
+						`\`${cmd}\` is a Microsoft Store stub on this host (it exits with "Python was not found"), and there is no \`py\` launcher. ` +
+						`Use uv instead: \`uv run script.py\`, \`uv run --with <pkg> python -c "..."\`, \`uv pip install <pkg>\`, \`uv venv .venv\`, \`uv python install 3.12\`.`,
+				};
+			}
+		}
+
+		if (OPENERS.has(cmd) && args.trim()) {
+			const target = args.trim();
+			rewritten = rewritten.replace(segment, `cmd //c start "" ${target}`);
+			note = `${cmd} 已改写为 cmd //c start ""（Windows 没有 xdg-open/open）。`;
+			continue;
+		}
+
+		if (cmd === "touch" || cmd === "whereis") {
+			return {
+				kind: "block",
+				reason: `\`${cmd}\` is not available. Use \`New-Item -ItemType File <path>\` in the powershell tool, or \`printf '' > <path>\` in bash.`,
+			};
+		}
+
+		if ((cmd === "make" || cmd === "gcc" || cmd === "g++" || cmd === "cmake") && isAbsent(facts, "make")) {
+			return {
+				kind: "block",
+				reason: `No C/C++ toolchain on PATH (\`${cmd}\` absent). Prefer a Node/Python scripted step, or install one with winget. Do not retry the same command.`,
+			};
+		}
+
+		if ((cmd === "docker" || cmd === "podman" || cmd === "kubectl") && isAbsent(facts, "docker")) {
+			return {
+				kind: "block",
+				reason: `\`${cmd}\` is not installed on this host. Skip container steps, or install with \`winget install --id Docker.DockerDesktop -e\` and say that a restart/login is required.`,
+			};
+		}
+
+		if (PATH_CONSUMERS.has(cmd)) {
+			const posixPath = args.match(/(^|\s)(\/home\/[A-Za-z0-9_.-]+|\/root|\/usr\/local\/[a-z]*)\b/);
+			if (posixPath) {
+				return {
+					kind: "block",
+					reason:
+						`\`${posixPath[2]}\` does not exist on Windows. The user's home is \`${facts.home}\` (bash: \`$HOME\`), ` +
+						`project root is \`${facts.cwdHint}\`, temp is \`$TEMP\`. Use those paths and retry once.`,
+				};
+			}
+		}
+	}
+
+	if (rewritten !== command) return { kind: "rewrite", command: rewritten, note };
+	return ALLOW;
+}
+
+/** Inspect a PowerShell command: catch bash habits that PowerShell rejects. */
+export function inspectPowerShell(command: string, _facts: HostFacts): GuardDecision {
+	if (!command.trim()) return ALLOW;
+	for (const segment of splitSegments(command)) {
+		const { word, args } = commandWord(segment);
+		const cmd = baseName(word).toLowerCase();
+		if (!cmd) continue;
+
+		if ((cmd === "ls" || cmd === "dir" || cmd === "ll") && /\s-[a-zA-Z]*[lahr][a-zA-Z]*\b/.test(segment)) {
+			return {
+				kind: "block",
+				reason: `PowerShell has no \`ls -la\`. Use \`Get-ChildItem -Force\` (recurse: \`-Recurse\`; sizes: \`| Format-Table Name,Length\`).`,
+			};
+		}
+
+		if ((cmd === "rm" || cmd === "del" || cmd === "rmdir") && /-(rf|fr|Rf|fR|r\s+-f)\b/.test(segment)) {
+			return {
+				kind: "block",
+				reason: `PowerShell has no \`rm -rf\`. Use \`Remove-Item -Recurse -Force <path>\` (confirm the path first).`,
+			};
+		}
+
+		if (cmd === "export") {
+			return {
+				kind: "block",
+				reason: `\`export\` is bash. In PowerShell: \`$env:NAME = "value"\` (session only).`,
+			};
+		}
+
+		if (cmd === "which") {
+			return { kind: "block", reason: `Use \`Get-Command <name>\` in PowerShell (\`where.exe <name>\` also works).` };
+		}
+
+		if (cmd === "grep" || cmd === "sed" || cmd === "awk" || cmd === "cut" || cmd === "tr" || cmd === "head" || cmd === "tail" || cmd === "wc" || cmd === "xargs") {
+			return {
+				kind: "block",
+				reason:
+					`\`${cmd}\` is a Unix tool, not a cmdlet. Either run it with the \`bash\` tool, or use PowerShell natives: ` +
+					`Select-String (grep), Get-Content -TotalCount N / -Tail N (head/tail), -replace (sed), Measure-Object -Line -Word -Character (wc).`,
+			};
+		}
+
+		if (cmd === "uname" || cmd === "chmod" || cmd === "chown") {
+			return {
+				kind: "block",
+				reason: `\`${cmd}\` does not exist in PowerShell. Host info: \`Get-CimInstance Win32_OperatingSystem\`; permissions: \`icacls\`. For the git exec bit: \`git update-index --chmod=+x <file>\`.`,
+			};
+		}
+
+		if (/\/dev\/null/.test(segment)) {
+			return { kind: "block", reason: `No \`/dev/null\` in PowerShell. Redirect instead: \`2>$null\` or \`> $null\`.` };
+		}
+
+		if (/\$[A-Z_][A-Z0-9_]{1,}\b/.test(args) && !/\$env:|\$PSVersionTable|\$PSScriptRoot|\$PWD\b|\$HOME\b/.test(segment)) {
+			const name = args.match(/\$([A-Z_][A-Z0-9_]{1,})\b/);
+			return {
+				kind: "block",
+				reason: `\`$${name?.[1] ?? "VAR"}\` is not a PowerShell variable. Environment variables are \`$env:${name?.[1] ?? "NAME"}\` (bash-style exports do not carry over).`,
+			};
+		}
+	}
+	return ALLOW;
+}
+
+/** Detects whether a command mutates anything (used to decide if a note should be surfaced). */
+export function describeDecision(decision: GuardDecision): string | undefined {
+	if (decision.kind === "rewrite") return decision.note;
+	if (decision.kind === "block") return decision.reason;
+	return undefined;
+}
+</file>
+
+<file path="src/probe.ts">
+import { execFile } from "node:child_process";
+import os from "node:os";
+
+/** Facts about this Windows host that the model cannot guess. */
+export interface HostFacts {
+	osVersion: string;
+	arch: string;
+	uiLocale: string;
+	ansiCodePage: string;
+	bashVersion: string;
+	bashKind: string;
+	pwshVersion: string;
+	pwshPath: string;
+	tools: Record<string, string>;
+	missing: string[];
+	stubs: string[];
+	drives: string[];
+	wslDistros: string[];
+	home: string;
+	cwdHint: string;
+	probedAt: string;
+	probeError?: string;
+}
+
+function exec(cmd: string, args: string[], timeout = 6000, encoding: BufferEncoding = "utf8"): Promise<string> {
+	return new Promise((resolve) => {
+		execFile(cmd, args, { timeout, windowsHide: true, encoding, maxBuffer: 2 << 20 }, (error, stdout) => {
+			resolve(error && !stdout ? "" : String(stdout ?? "").trim());
+		});
+	});
+}
+
+/**
+ * One PowerShell process that reports host facts. Tools are executed with an explicit
+ * `--version` flag and empty stdin: a bare `& node` would start a REPL and hang the probe.
+ */
+const PS_SCRIPT = String.raw`
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ErrorActionPreference='SilentlyContinue'
+function Ver($name){
+  $out = $null | & $name '--version' 2>&1 | Out-String
+  if($out){ ($out -split "\r?\n" | Where-Object { $_.Trim() } | Select-Object -First 1).Trim() }
+}
+"os|" + [Environment]::OSVersion.Version.ToString()
+"arch|" + $env:PROCESSOR_ARCHITECTURE
+"locale|" + (Get-UICulture).Name
+"acp|" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage').ACP
+"pwsh|" + $PSVersionTable.PSVersion.ToString()
+"pwshpath|" + [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+foreach($t in @('git','node','npm','rg','fd','uv','gh','winget','scoop','choco','pnpm','bun','deno','docker','wsl','make','py','python','python3','pip','7z','tar','curl','jq','bat','delta','code','wt')){
+  $c = Get-Command $t -ErrorAction SilentlyContinue
+  if($c){ "have|$t|$($c.Source)" } else { "miss|$t" }
+}
+foreach($t in @('python','python3','pip','py')){
+  if(Get-Command $t -ErrorAction SilentlyContinue){
+    $o = ($null | & $t '--version' 2>&1 | Out-String).Trim()
+    "pycheck|$t|" + ($o -replace "\r?\n", " ")
+  }
+}
+foreach($t in @('git','node','npm','rg','uv','gh')){
+  if(Get-Command $t -ErrorAction SilentlyContinue){ "ver|$t|" + (Ver $t) }
+}
+"drives|" + (((Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Root.Substring(0,2) }) | Where-Object { $_ -match '^[A-Z]:$' } | Sort-Object -Unique) -join ',')
+`;
+
+const CORE_TOOLS = ["git", "node", "npm", "rg", "fd", "uv", "gh", "winget", "pnpm", "python", "py", "make", "jq", "bat", "docker"];
+
+function classifyBash(kernel: string, version: string): string {
+	const k = kernel.toUpperCase();
+	if (k.includes("CYGWIN")) return "Cygwin bash";
+	if (k.includes("MINGW") || k.includes("MSYS")) return "Git bash (MSYS2)";
+	if (k.startsWith("LINUX")) return "Linux bash (WSL or container)";
+	return version ? "bash" : "unknown";
+}
+
+/** Collect host facts. Never throws; missing tools just show up as absent. */
+export async function probeHost(cwd: string): Promise<HostFacts> {
+	const [psOut, bashOut, wslOut] = await Promise.all([
+		exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT]).then((out) =>
+			out ? out : exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT]),
+		),
+		exec("bash", ["-c", 'uname -s; printf "%s" "$BASH_VERSION"']),
+		// wsl.exe writes UTF-16LE regardless of the console code page.
+		exec("wsl.exe", ["-l", "-q"], 4000, "utf16le"),
+	]);
+	const [bashKernel = "", bashVersion = ""] = bashOut.split(/\r?\n/);
+
+	const facts: HostFacts = {
+		osVersion: "",
+		arch: process.arch === "x64" ? "x64" : process.arch,
+		uiLocale: "",
+		ansiCodePage: "",
+		bashVersion,
+		bashKind: classifyBash(bashKernel, bashVersion),
+		pwshVersion: "",
+		pwshPath: "",
+		tools: {},
+		missing: [],
+		stubs: [],
+		drives: [],
+		wslDistros: wslOut
+			.split(/\r?\n/)
+			.map((line) => line.replace(/\u0000/g, "").trim())
+			.filter((line) => line && !/Windows Subsystem|wsl|已安装|发行版|适用于/i.test(line)),
+		home: os.homedir().replace(/\\/g, "/"),
+		cwdHint: cwd,
+		probedAt: new Date().toISOString(),
+	};
+
+	const seen = new Set<string>();
+	for (const line of psOut.split(/\r?\n/)) {
+		const parts = line.split("|");
+		const key = parts[0];
+		if (!key) continue;
+		seen.add(key);
+		if (key === "os") facts.osVersion = parts[1] ?? "";
+		else if (key === "arch") facts.arch = parts[1] || facts.arch;
+		else if (key === "locale") facts.uiLocale = parts[1] ?? "";
+		else if (key === "acp") facts.ansiCodePage = parts[1] ?? "";
+		else if (key === "pwsh") facts.pwshVersion = parts[1] ?? "";
+		else if (key === "pwshpath") facts.pwshPath = (parts[1] ?? "").replace(/\\/g, "/");
+		else if (key === "drives") facts.drives = (parts[1] ?? "").split(",").filter(Boolean);
+		else if (key === "have") {
+			const name = parts[1] ?? "";
+			facts.tools[name] = "installed";
+		} else if (key === "pycheck") {
+			const name = parts[1] ?? "";
+			const output = parts.slice(2).join("|");
+			// A Windows store execution alias "exists" but exits with this message.
+			if (/Python was not found|app execution alias|Microsoft Store/i.test(output)) {
+				delete facts.tools[name];
+				if (!facts.stubs.includes(name)) facts.stubs.push(name);
+			} else if (output) {
+				facts.tools[name] = output.replace(/\s+/g, " ").slice(0, 60);
+			}
+		} else if (key === "ver") {
+			const name = parts[1] ?? "";
+			const version = parts.slice(2).join("|").replace(/\s+/g, " ").slice(0, 60).trim();
+			if (facts.tools[name] && version) facts.tools[name] = version;
+		} else if (key === "miss") {
+			facts.missing.push(parts[1] ?? "");
+		}
+	}
+
+	// Best effort: if PowerShell was unavailable, fall back to a PATH scan.
+	if (!seen.has("os")) {
+		facts.osVersion = `${os.type()} ${os.release()}`;
+		facts.probeError = "PowerShell probe returned nothing; tool list degraded to a PATH scan.";
+		for (const name of CORE_TOOLS) {
+			const found = await exec("where.exe", [name], 1500);
+			if (found) facts.tools[name] = "installed";
+			else facts.missing.push(name);
+		}
+	}
+	facts.missing = facts.missing.filter((name) => !facts.tools[name]);
+	return facts;
+}
+
+/** Compact human-readable report used by the `win_env` tool and the prompt section. */
+export function formatFacts(facts: HostFacts): string {
+	const have = Object.entries(facts.tools)
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([name, version]) => {
+			if (version === "installed") return name;
+			const numeric = version.match(/(\d+(?:\.\d+)+[\w.-]*)/);
+			if (numeric) return `${name} ${numeric[1]}`;
+			const word = version.match(/([vV]?\d[\w.-]*)/);
+			return word ? `${name} ${word[1]}` : name;
+		});
+	const lines = [
+		`OS: Windows ${facts.osVersion} (${facts.arch}), UI locale ${facts.uiLocale || "?"}, ANSI/OEM code page ${facts.ansiCodePage || "?"}${facts.ansiCodePage === "936" ? " = GBK, so native .exe output with Chinese text decodes as mojibake in bash" : ""}`,
+		`bash tool: ${facts.bashKind} ${facts.bashVersion} — POSIX coreutils present; \`C:/dev/x\` and \`/c/dev/x\` both resolve`,
+		`powershell tool: pwsh ${facts.pwshVersion || "MISSING"}${facts.pwshPath ? ` (${facts.pwshPath})` : ""}`,
+		`Available CLIs: ${have.join(", ") || "none detected"}`,
+		facts.stubs.length ? `Broken stubs (present, exit non-zero): ${facts.stubs.join(", ")}` : "",
+		facts.missing.length ? `Absent: ${facts.missing.join(", ")}` : "",
+		`Drives: ${facts.drives.join(" ") || "C:"}   Home: ${facts.home}`,
+		facts.wslDistros.length
+			? `WSL distros: ${facts.wslDistros.join(", ")} — \`wsl -e bash -lc '<cmd>'\` runs real Linux (apt/pip live in there, not on Windows)`
+			: "wsl.exe: no distro installed, so it cannot run Linux commands",
+	];
+	return lines.filter(Boolean).join("\n");
+}
+</file>
+
+<file path="src/prompt.ts">
+import { formatFacts, type HostFacts } from "./probe.ts";
+
+/**
+ * The prompt section that keeps the model from emitting Linux commands on Windows.
+ * Everything here is a hard fact about this host (probed at session start) plus the
+ * command shapes that silently fail on it.
+ */
+export function buildWindowsPromptSection(facts: HostFacts): string {
+	const absent = new Set(facts.missing);
+	const notes: string[] = [];
+
+	if (absent.has("python") || facts.stubs.includes("python")) {
+		notes.push(
+			"Python: `python`/`python3`/`pip` are Microsoft Store stubs that exit with \"Python was not found\"; there is no `py` launcher. Use `uv run <script>` / `uv pip install <pkg>` / `uv python install <ver>`.",
+		);
+	}
+	if (absent.has("scoop") && absent.has("choco")) {
+		notes.push("Package installs: only winget exists — `winget install --id <PackageId> -e --accept-source-agreements` (`winget search <name>` to find the id). No scoop/choco/brew/apt.");
+	}
+	if (facts.pwshVersion) {
+		notes.push("Windows-native work (services, registry, WMI/CIM, scheduled tasks, ACLs, .NET/COM, installers with Windows-style args) belongs in the `powershell` tool, not bash.");
+	}
+	if (facts.ansiCodePage === "936") {
+		notes.push("Console code page is 936 (GBK): a native .exe printing Chinese decodes as mojibake in `bash`. Run it through `powershell` (pwsh emits UTF-8) or `cmd //c chcp 65001 >nul & ...`.");
+	}
+
+	return [
+		"This host is Windows, not Linux. The facts below were probed, not assumed:",
+		"",
+		formatFacts(facts),
+		"",
+		"Two shells are available — pick deliberately:",
+		`- \`bash\` = ${facts.bashKind}. POSIX coreutils (ls, grep, sed, awk, find, xargs) work; \`C:/dev/proj\` and \`/c/dev/proj\` both resolve.`,
+		"- `powershell` = pwsh 7. Native Windows tooling, cmdlets, and any command whose arguments differ from POSIX conventions.",
+		facts.wslDistros.length
+			? `- WSL is installed (${facts.wslDistros.join(", ")}): \`wsl -e bash -lc '<cmd>'\` is real Linux with apt/pip, but it is a separate filesystem (/mnt/c/...) — use it only when a Linux-only tool is genuinely required, never for ordinary file or build work.`
+			: "- WSL is installed but has no distro: `wsl <cmd>` cannot give you apt, so do not try it.",
+		"",
+		"Commands that always fail here (a guard blocks them before they run and returns the fix):",
+		"1. `sudo` — no elevation model. If a step truly needs admin, say so and stop retrying.",
+		"2. `apt` `apt-get` `dpkg` `yum` `dnf` `pacman` `apk` `snap` `brew` — absent. Install with winget (see below).",
+		"3. `systemctl` `journalctl` `service … start` — no systemd. Use `Get-Service`, `Start-Service`, `New-Service`, or `sc.exe`.",
+		...notes.map((note, index) => `${index + 4}. ${note}`),
+		"",
+		"Portability rules:",
+		"- Paths: forward slashes (`C:/dev/pi-ops`) work in both shells. `$HOME` is a real directory; `/root`, `/usr/local`, `/home/<user>` are not. Quote paths containing spaces.",
+		"- Temp files go to `$TEMP` (bash: `/c/Users/.../AppData/Local/Temp`), not `/tmp`, when another Windows program must read them.",
+		"- PowerShell is not bash: env vars are `$env:NAME`; `ls -la` → `Get-ChildItem -Force`; `rm -rf` → `Remove-Item -Recurse -Force`; `2>/dev/null` → `2>$null`; `grep`/`sed`/`awk` only exist on the bash side.",
+		"- No `xdg-open`/`open`: `powershell` `Start-Process <path>`; bash `cmd //c start \"\" \"<path>\"`.",
+		"- `chmod`/`chown` barely matter: the git exec bit is `git update-index --chmod=+x <file>`.",
+		"- CRLF breaks `#!/usr/bin/env bash` scripts: `sed -i 's/\\r$//' <file>` before running them.",
+		"- Prefer the `win_env` tool over ad-hoc probing (`ver`, `uname`, `Get-ComputerInfo`), `read_many` over repeated `cat`, and `rg` (installed) over `find | xargs grep`.",
+		"- Before retrying a failed command, read the error: if it is a missing tool, use the substitute above instead of re-running the same command with different quoting.",
+		"- Native Windows programs often need Windows-style arguments; prefer `powershell` over bash for them instead of escaping across the boundary.",
+	].join("\n");
+}
+</file>
+
+<file path="test/guard.test.mjs">
+// Guard regression tests. Run: node test/guard.test.mjs
+import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+
+const jiti = createJiti(import.meta.url);
+const { inspectBash, inspectPowerShell, splitSegments, commandWord } = await jiti.import("C:/dev/pi-ops/src/guard.ts");
+
+const facts = {
+	osVersion: "10.0.26200.0",
+	arch: "x64",
+	uiLocale: "zh-CN",
+	ansiCodePage: "936",
+	bashVersion: "5.3.5(1)-release",
+	bashKind: "Cygwin bash",
+	pwshVersion: "7.6.7",
+	pwshPath: "C:/Program Files/PowerShell/7/pwsh.exe",
+	tools: { git: "git version 2.55", node: "v24.20.0", rg: "ripgrep 15.2.0", uv: "uv 0.13.1", winget: "v1.29", npm: "11.19.0", fd: "fd 10" },
+	missing: ["python", "py", "make", "docker", "scoop", "choco", "pip", "python3"],
+	stubs: ["python", "python3"],
+	drives: ["C:", "D:"],
+	home: "C:/Users/52484",
+	cwdHint: "C:/dev/pi-ops",
+	probedAt: new Date().toISOString(),
+};
+
+const cases = [
+	// [label, kind, command, expected kind, expected substring]
+	["sudo stripped", "bash", "sudo ls /c/dev", "rewrite", "ls /c/dev"],
+	["apt blocked", "bash", "sudo apt-get install -y jq", "block", "winget"],
+	["brew blocked", "bash", "brew install ripgrep", "block", "winget"],
+	["systemctl blocked", "bash", "systemctl restart nginx", "block", "Get-Service"],
+	["python stub blocked", "bash", "python3 -m http.server 8000", "block", "uv run"],
+	["python after pipe blocked", "bash", "cat x | python -c 'print(1)'", "block", "uv run"],
+	["pip blocked", "bash", "pip install requests", "block", "uv pip install"],
+	["xdg-open rewritten", "bash", "xdg-open report.html", "rewrite", 'cmd //c start "" report.html'],
+	["posix home blocked", "bash", "cd /home/zhz/project && ls", "block", "C:/Users/52484"],
+	["make blocked", "bash", "make build", "block", "toolchain"],
+	["docker blocked", "bash", "docker compose up", "block", "Docker"],
+	["normal command allowed", "bash", "cd C:/dev/pi-ops && node --version", "allow", ""],
+	["rg allowed", "bash", "rg -n 'apt-get' src/", "allow", ""],
+	["git allowed", "bash", "git status --short", "allow", ""],
+	["uv allowed", "bash", "uv run script.py", "allow", ""],
+	["echo apt allowed", "bash", "echo 'apt-get is unavailable'", "allow", ""],
+	["powershell ls -la blocked", "ps", "ls -la", "block", "Get-ChildItem -Force"],
+	["powershell rm -rf blocked", "ps", "rm -rf node_modules", "block", "Remove-Item -Recurse -Force"],
+	["powershell export blocked", "ps", "export PATH=/x:$PATH", "block", "$env:"],
+	["powershell bash grep blocked", "ps", "ls | grep foo", "block", "Select-String"],
+	["powershell dev null blocked", "ps", "node app.js 2>/dev/null", "block", "$null"],
+	["powershell env var blocked", "ps", "echo $HOME_PATH", "block", "$env:"],
+	["powershell native allowed", "ps", "Get-ChildItem -Force", "allow", ""],
+	["powershell env allowed", "ps", "$env:PATH", "allow", ""],
+];
+
+let failed = 0;
+for (const [label, shell, command, expectedKind, expectedSubstring] of cases) {
+	const decision = shell === "ps" ? inspectPowerShell(command, facts) : inspectBash(command, facts);
+	const kindOk = decision.kind === expectedKind;
+	const sub = expectedKind === "block" ? decision.reason : expectedKind === "rewrite" ? decision.command : "";
+	const subOk = !expectedSubstring || String(sub).includes(expectedSubstring);
+	if (!kindOk || !subOk) {
+		failed++;
+		console.error(`FAIL ${label}: expected ${expectedKind}/${expectedSubstring}, got ${decision.kind} :: ${JSON.stringify(decision)}`);
+	}
+}
+
+// Segment splitting must not cut inside quotes.
+const segments = splitSegments(`echo "a && b" && rg -n "x|y" src`);
+if (segments.length !== 2) {
+	failed++;
+	console.error(`FAIL splitSegments: ${JSON.stringify(segments)}`);
+}
+const { word } = commandWord(`FOO=1 BAR="x y" sudo env git status`);
+if (word !== "git") {
+	failed++;
+	console.error(`FAIL commandWord: ${word}`);
+}
+
+console.log(failed === 0 ? `PASS all ${cases.length + 2} guard checks` : `${failed} FAILED`);
+process.exit(failed === 0 ? 0 : 1);
+</file>
+
+<file path="test/make-fixtures.mjs">
+// Generates the binary fixtures used by tests (no external zip/python needed).
+// Usage: node test/make-fixtures.mjs
+import { deflateRawSync } from "node:zlib";
+import { mkdirSync, writeFileSync } from "node:fs";
+
+const crcTable = (() => {
+	const table = new Uint32Array(256);
+	for (let i = 0; i < 256; i++) {
+		let c = i;
+		for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+		table[i] = c >>> 0;
+	}
+	return table;
+})();
+
+function crc32(buffer) {
+	let crc = 0xffffffff;
+	for (const byte of buffer) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+	return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Build a ZIP archive with deflate-compressed entries. */
+export function makeZip(files) {
+	const locals = [];
+	const centrals = [];
+	let offset = 0;
+	for (const [name, content] of Object.entries(files)) {
+		const nameBytes = Buffer.from(name, "utf8");
+		const data = Buffer.from(content, "utf8");
+		const compressed = deflateRawSync(data);
+		const crc = crc32(data);
+		const local = Buffer.alloc(30);
+		local.writeUInt32LE(0x04034b50, 0);
+		local.writeUInt16LE(20, 4);
+		local.writeUInt16LE(0x0800, 6);
+		local.writeUInt16LE(8, 8);
+		local.writeUInt16LE(0, 10);
+		local.writeUInt16LE(0, 12);
+		local.writeUInt32LE(crc, 14);
+		local.writeUInt32LE(compressed.length, 18);
+		local.writeUInt32LE(data.length, 22);
+		local.writeUInt16LE(nameBytes.length, 26);
+		local.writeUInt16LE(0, 28);
+		locals.push(local, nameBytes, compressed);
+
+		const central = Buffer.alloc(46);
+		central.writeUInt32LE(0x02014b50, 0);
+		central.writeUInt16LE(20, 4);
+		central.writeUInt16LE(20, 6);
+		central.writeUInt16LE(0x0800, 8);
+		central.writeUInt16LE(8, 10);
+		central.writeUInt16LE(0, 12);
+		central.writeUInt16LE(0, 14);
+		central.writeUInt32LE(crc, 16);
+		central.writeUInt32LE(compressed.length, 20);
+		central.writeUInt32LE(data.length, 24);
+		central.writeUInt16LE(nameBytes.length, 28);
+		central.writeUInt16LE(0, 30);
+		central.writeUInt16LE(0, 32);
+		central.writeUInt16LE(0, 34);
+		central.writeUInt16LE(0, 36);
+		central.writeUInt32LE(0, 38);
+		central.writeUInt32LE(offset, 42);
+		centrals.push(central, nameBytes);
+		offset += local.length + nameBytes.length + compressed.length;
+	}
+	const centralBuffer = Buffer.concat(centrals);
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0);
+	eocd.writeUInt16LE(Object.keys(files).length, 8);
+	eocd.writeUInt16LE(Object.keys(files).length, 10);
+	eocd.writeUInt32LE(centralBuffer.length, 12);
+	eocd.writeUInt32LE(offset, 16);
+	return Buffer.concat([...locals, centralBuffer, eocd]);
+}
+
+const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Quarterly report</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Chapter 1 — </w:t></w:r><w:r><w:t>Windows notes</w:t></w:r><w:r><w:tab/><w:t>tabbed</w:t></w:r></w:p>
+    <w:p/>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Retries</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>7</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>中文段落：命令执行失败</w:t></w:r><w:r><w:t> &amp; more</w:t></w:r></w:p>
+    <w:p><w:r><w:delText>deleted revision text</w:delText></w:r><w:r><w:t>kept text</w:t></w:r></w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`;
+
+const headerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential header</w:t></w:r></w:p></w:hdr>`;
+
+mkdirSync("test/fixtures", { recursive: true });
+writeFileSync(
+	"test/fixtures/sample.docx",
+	makeZip({
+		"[Content_Types].xml": '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+		"word/document.xml": documentXml,
+		"word/header1.xml": headerXml,
+	}),
+);
+writeFileSync("test/fixtures/not-a-doc.docx", makeZip({ "hello.txt": "not word" }));
+console.log("wrote test/fixtures/sample.docx and test/fixtures/not-a-doc.docx");
+</file>
+
+<file path="test/smoke.test.mjs">
+// Smoke test: load the real extension entry point and verify what it registers.
+// Run: node test/smoke.test.mjs
+import assert from "node:assert/strict";
+import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+
+const jiti = createJiti(import.meta.url, {
+	alias: { typebox: "C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/typebox/build/index.mjs" },
+});
+
+const CWD = "C:/dev/pi-ops";
+const mod = await jiti.import(`${CWD}/src/index.ts`);
+const piOps = mod.default;
+assert.equal(typeof piOps, "function", "default export must be the extension factory");
+
+const tools = [];
+const commands = [];
+const events = [];
+const flags = [];
+const pi = {
+	registerTool: (tool) => tools.push(tool),
+	registerCommand: (name) => commands.push(name),
+	registerFlag: (name) => flags.push(name),
+	registerShortcut() {},
+	on: (name) => events.push(name),
+	getAllTools: () => [
+		{ name: "powershell" },
+		{ name: "grep" },
+		{ name: "find" },
+		{ name: "ls" },
+	],
+	getActiveTools: () => ["read", "bash", "edit", "write"],
+	setActiveTools() {},
+	getFlag: () => false,
+	sendMessage() {},
+};
+
+piOps(pi);
+
+const names = tools.map((tool) => tool.name).sort();
+assert.deepEqual(names, ["diff_files", "read_docx", "read_many", "read_pdf", "read_table", "win_env"], `registered tools: ${names.join(", ")}`);
+for (const tool of tools) {
+	assert.equal(typeof tool.description, "string");
+	assert.ok(tool.description.length > 40, `${tool.name} needs a usable description`);
+	assert.equal(typeof tool.execute, "function");
+	assert.ok(tool.parameters, `${tool.name} needs a parameters schema`);
+	assert.equal(typeof tool.promptSnippet, "string", `${tool.name} needs a prompt snippet`);
+}
+
+assert.deepEqual(flags, ["no-win-guard"]);
+assert.deepEqual(commands, ["winenv"]);
+for (const required of ["session_start", "before_agent_start", "tool_call"]) {
+	assert.ok(events.includes(required), `missing handler: ${required}`);
+}
+
+console.log(`smoke: ${tools.length} tools, ${commands.length} command, ${events.length} event handlers — OK`);
+</file>
+
+<file path="LICENSE">
+MIT License
+
+Copyright (c) 2026 geantendormi76
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</file>
+
+<file path="tsconfig.json">
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@earendil-works/pi-coding-agent": ["C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],
+      "@earendil-works/pi-ai": ["C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/@earendil-works/pi-ai/dist/index.d.ts"],
+      "typebox": ["C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/typebox/build/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.mjs"]
+}
+</file>
+
+<file path="src/tools/diff-core.ts">
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { execFileText } from "./exec.ts";
+
+import { createHash } from "node:crypto";
+
+/** Short content hash for "did this actually change?" checks. */
+export function shortHash(content: string): string {
+	return createHash("sha256").update(content, "utf8").digest("hex").slice(0, 12);
+}
+
+export function lineCount(content: string): number {
+	if (!content) return 0;
+	return content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
+}
+
+/** Count hunks and added/removed lines in a unified diff. */
+export function summarizeDiff(diff: string): { hunks: number; added: number; removed: number } {
+	let hunks = 0;
+	let added = 0;
+	let removed = 0;
+	for (const line of diff.split("\n")) {
+		if (line.startsWith("@@")) hunks++;
+		else if (line.startsWith("+") && !line.startsWith("+++")) added++;
+		else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+	}
+	return { hunks, added, removed };
+}
+
+/** Materialize `HEAD:<file>` so it can be diffed against the working copy. */
+export async function stashHeadVersion(file: string): Promise<{ tempPath: string; reloadedFrom: string }> {
+	const root = await execFileText("git", ["-C", path.dirname(file), "rev-parse", "--show-toplevel"], 20_000);
+	if (root.code !== 0) throw new Error(`not inside a git repository (${root.stderr.trim() || `exit ${root.code}`})`);
+	const top = root.stdout.trim();
+	const relative = path.relative(top, file).split(path.sep).join("/");
+	const show = await execFileText("git", ["-C", top, "show", `HEAD:${relative}`], 30_000);
+	if (show.code !== 0) throw new Error(`HEAD has no version of ${relative} (${show.stderr.trim() || `exit ${show.code}`})`);
+	const tempPath = path.join(tmpdir(), `pi-ops-head-${process.pid}-${Date.now()}${path.extname(file) || ".txt"}`);
+	await writeFile(tempPath, show.stdout, "utf8");
+	return { tempPath, reloadedFrom: `HEAD:${relative}` };
+}
+
+/** Rewrite the `---`/`+++`/`diff --git` header lines so they name the real files, not temp paths. */
+export function relabelDiff(diff: string, before: string, after: string): string {
+	return diff
+		.split("\n")
+		.map((line) => {
+			if (line.startsWith("diff --git")) return `diff --git a/${before} b/${after}`;
+			if (line.startsWith("--- ")) return `--- ${before}`;
+			if (line.startsWith("+++ ")) return `+++ ${after}`;
+			return line;
+		})
+		.join("\n");
+}
+</file>
+
+<file path="src/tools/docx-core.ts">
+import path from "node:path";
+import { inflateRawSync } from "node:zlib";
+
+/** Read the central directory of a zip archive and return the requested entries. */
+export function readZipEntries(buffer: Buffer, wanted: string[]): Map<string, Buffer> {
+	const entries = new Map<string, Buffer>();
+	// End of central directory: signature 0x06054b50, searched from the tail (comment <= 64K).
+	let eocd = -1;
+	for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 66_000); i--) {
+		if (buffer.readUInt32LE(i) === 0x06054b50) {
+			eocd = i;
+			break;
+		}
+	}
+	if (eocd < 0) throw new Error("not a zip archive (no end-of-central-directory record)");
+
+	const count = buffer.readUInt16LE(eocd + 10);
+	let offset = buffer.readUInt32LE(eocd + 16);
+	for (let index = 0; index < count; index++) {
+		if (buffer.readUInt32LE(offset) !== 0x02014b50) break;
+		const method = buffer.readUInt16LE(offset + 10);
+		const compressedSize = buffer.readUInt32LE(offset + 20);
+		const nameLength = buffer.readUInt16LE(offset + 28);
+		const extraLength = buffer.readUInt16LE(offset + 30);
+		const commentLength = buffer.readUInt16LE(offset + 32);
+		const localOffset = buffer.readUInt32LE(offset + 42);
+		const name = buffer.toString("utf8", offset + 46, offset + 46 + nameLength);
+		offset += 46 + nameLength + extraLength + commentLength;
+		if (!wanted.includes(name)) continue;
+
+		const localNameLength = buffer.readUInt16LE(localOffset + 26);
+		const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+		const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+		const data = buffer.subarray(dataStart, dataStart + compressedSize);
+		entries.set(name, method === 0 ? Buffer.from(data) : inflateRawSync(data));
+	}
+	return entries;
+}
+
+function decodeEntities(text: string): string {
+	return text
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&quot;/g, '"')
+		.replace(/&apos;/g, "'")
+		.replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
+		.replace(/&#x([0-9a-fA-F]+);/g, (_, code: string) => String.fromCodePoint(Number.parseInt(code, 16)))
+		.replace(/&amp;/g, "&");
+}
+
+/** Paragraph-block paging bounds, mirroring dsh-ops' read_docx contract. */
+export const DOCX_DEFAULT_PARAGRAPHS = 200;
+export const DOCX_MAX_PARAGRAPHS_PER_CALL = 1000;
+
+export interface BlockPage {
+	text: string;
+	total: number;
+	offset: number;
+	limit: number;
+	shown: number;
+	nextOffset?: number;
+}
+
+/** Split converted body text into paragraph blocks (blank-line separated). */
+export function splitBlocks(text: string): string[] {
+	return text.split(/\n{2,}/).filter((block) => block.trim());
+}
+
+/** Page through paragraph blocks with 1-based offset/limit. */
+export function paginateBlocks(text: string, offset?: number, limit?: number): BlockPage {
+	const blocks = splitBlocks(text);
+	const start = Math.max(1, Math.floor(offset ?? 1));
+	const size = Math.min(DOCX_MAX_PARAGRAPHS_PER_CALL, Math.max(1, Math.floor(limit ?? DOCX_DEFAULT_PARAGRAPHS)));
+	const slice = blocks.slice(start - 1, start - 1 + size);
+	const nextOffset = start - 1 + slice.length < blocks.length ? start + slice.length : undefined;
+	return { text: slice.join("\n\n"), total: blocks.length, offset: start, limit: size, shown: slice.length, nextOffset };
+}
+
+/** Convert WordprocessingML (`word/document.xml`) into plain text. */
+export function docxXmlToText(xml: string): string {
+	let text = xml
+		// Drop deleted revisions and field instructions before any text extraction.
+		.replace(/<w:delText[\s\S]*?<\/w:delText>/g, "")
+		.replace(/<w:instrText[\s\S]*?<\/w:instrText>/g, "");
+
+	// Inside a table a paragraph break separates cell content, not rows: keep each row on one line.
+	text = text.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, (table: string) => table.replace(/<\/w:p>/g, " "));
+
+	text = text
+		// Structure → text markers.
+		.replace(/<w:tab\/>/g, "\t")
+		.replace(/<w:br\s*\/>/g, "\n")
+		.replace(/<\/w:tc>/g, " | ")
+		.replace(/<\/w:tr>/g, "\n")
+		.replace(/<\/w:p>/g, "\n")
+		// Keep run text (including runs inside hyperlinks/smartTags).
+		.replace(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g, (_match: string, content: string) => decodeEntities(content));
+	// Everything still tagged is markup (including embedded objects and field codes).
+	text = text.replace(/<[^>]+>/g, "");
+	return text
+		.replace(/\r/g, "")
+		.split("\n")
+		.map((line) => line.replace(/ {2,}/g, " ").replace(/\s*\|\s*$/, "").trim())
+		.join("\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+</file>
+
+<file path="src/tools/docx.ts">
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { clip } from "./text.ts";
+import { DOCX_DEFAULT_PARAGRAPHS, DOCX_MAX_PARAGRAPHS_PER_CALL, docxXmlToText, paginateBlocks, readZipEntries } from "./docx-core.ts";
+
+const DEFAULT_MAX_CHARS = 40_000;
+const MAX_DOCX_BYTES = 64 * 1024 * 1024;
+
+export function registerReadDocx(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "read_docx",
+		label: "Read Word document",
+		description:
+			"Extract the text of a .docx/.docm/.dotx file (paragraphs, tables as `cell | cell`, tabs and line breaks) without Word or LibreOffice. Read-only, no network, no external binaries: it unzips word/document.xml in-process. Paged by paragraph block with offset/limit (default 1/200, max 1000) and reports the next offset.",
+		promptSnippet: "Extract text from a Word .docx file",
+		promptGuidelines: [
+			"Use read_docx instead of asking the user to paste document contents; it reads locally and cheaply.",
+			"Legacy binary .doc files are not supported — ask for .docx or a LibreOffice/Word conversion.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the .docx file (absolute or relative to cwd)" }),
+			offset: Type.Optional(Type.Number({ description: "First paragraph block, 1-based (default 1)" })),
+			limit: Type.Optional(Type.Number({ description: `Paragraph blocks to show, 1-${DOCX_MAX_PARAGRAPHS_PER_CALL} (default ${DOCX_DEFAULT_PARAGRAPHS})` })),
+			include_headers: Type.Optional(Type.Boolean({ description: "Also append header/footer text (default false)" })),
+			max_chars: Type.Optional(Type.Number({ description: `Output budget (default ${DEFAULT_MAX_CHARS})` })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const cwd = ctx.cwd ?? process.cwd();
+			const resolved = path.isAbsolute(params.path) ? params.path : path.resolve(cwd, params.path);
+			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? DEFAULT_MAX_CHARS));
+
+			if (/\.doc$/i.test(resolved)) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `${params.path}: legacy binary .doc is not supported. Convert with \`powershell\` + Word COM (\`$w = New-Object -ComObject Word.Application\`) or LibreOffice \`soffice --convert-to docx\`, then read the .docx.`,
+						},
+					],
+					details: { error: "legacy-doc" },
+				};
+			}
+
+			let buffer: Buffer;
+			try {
+				const info = await stat(resolved);
+				if (info.size > MAX_DOCX_BYTES) {
+					return {
+						content: [{ type: "text" as const, text: `${params.path}: ${(info.size / 1024 / 1024).toFixed(1)} MiB exceeds the ${MAX_DOCX_BYTES / 1024 / 1024} MiB limit for in-process parsing.` }],
+						details: { error: "too-large", bytes: info.size },
+					};
+				}
+				buffer = await readFile(resolved);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+				return { content: [{ type: "text" as const, text: `${params.path}: ${code === "ENOENT" ? "NOT FOUND" : `read failed (${code})`}` }], details: { error: code } };
+			}
+
+			const wanted = ["word/document.xml"];
+			if (params.include_headers) {
+				wanted.push("word/header1.xml", "word/header2.xml", "word/header3.xml", "word/footer1.xml", "word/footer2.xml", "word/footer3.xml");
+			}
+
+			let entries: Map<string, Buffer>;
+			try {
+				entries = readZipEntries(buffer, wanted);
+			} catch (error) {
+				return {
+					content: [{ type: "text" as const, text: `${params.path}: ${error instanceof Error ? error.message : String(error)} — this is not an OOXML document.` }],
+					details: { error: "not-zip" },
+				};
+			}
+
+			const document = entries.get("word/document.xml");
+			if (!document) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `${params.path}: zip archive has no word/document.xml — it is not a Word document (${[...entries.keys()].join(", ") || "no matching entries"}).`,
+						},
+					],
+					details: { error: "not-docx" },
+				};
+			}
+
+			const body = docxXmlToText(document.toString("utf8"));
+			const page = paginateBlocks(body, params.offset, params.limit);
+			const parts = [page.text];
+			if (params.include_headers) {
+				for (const name of [...entries.keys()].filter((entry) => entry !== "word/document.xml")) {
+					const text = docxXmlToText(entries.get(name)!.toString("utf8"));
+					if (text) parts.push(`--- ${name} ---\n${text}`);
+				}
+			}
+
+			const full = parts.filter(Boolean).join("\n\n");
+			const rangeLabel = page.shown > 1 ? `blocks ${page.offset}–${page.offset + page.shown - 1}` : `block ${page.offset}`;
+			const continueLabel = page.nextOffset ? `, nextOffset ${page.nextOffset}` : "";
+			const clipped = clip(full || "(document contains no extractable text)", maxChars);
+			const header = `${params.path} — Word document, ${rangeLabel} of ${page.total}${continueLabel}, ${body.length} chars${clipped.truncated ? `, showing ${maxChars}` : ""}`;
+			return {
+				content: [{ type: "text" as const, text: `${header}\n\n${clipped.text}` }],
+				details: { total: page.total, offset: page.offset, shown: page.shown, nextOffset: page.nextOffset, chars: body.length, truncated: clipped.truncated },
+			};
+		},
+	});
+}
+</file>
+
+<file path="src/tools/pdf.ts">
+import { access, stat } from "node:fs/promises";
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { clip, junkRatio } from "./text.ts";
+import {
+	extractPdfText,
+	MAX_DOCUMENT_BYTES,
+	PDF_DEFAULT_PAGES,
+	PDF_MAX_PAGES_PER_CALL,
+	pageWindow,
+	parsePageRange,
+} from "./pdf-core.ts";
+
+const DEFAULT_MAX_CHARS = 40_000;
+
+export function registerReadPdf(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "read_pdf",
+		label: "Read PDF",
+		description:
+			"Extract a PDF's text with layout preserved and pages labelled, using the pdftotext binary already present in Git for Windows (pypdf via uv as fallback). Pages are addressed by offset/limit (default 1/10, max 32 per call) or by an explicit `pages` list, and the header reports the page window plus the next offset to continue from. No network, no shell.",
+		promptSnippet: "Extract text from a PDF (layout preserved, page windows)",
+		promptGuidelines: [
+			"Use read_pdf for PDFs instead of asking the user to paste text, converting pages to images, or installing poppler.",
+			'Continue a long PDF with `offset: <nextOffset from the header>` rather than re-reading from page 1.',
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the .pdf file" }),
+			offset: Type.Optional(Type.Number({ description: `First page, 1-based (default 1)` })),
+			limit: Type.Optional(Type.Number({ description: `Pages to read, 1-${PDF_MAX_PAGES_PER_CALL} (default ${PDF_DEFAULT_PAGES})` })),
+			pages: Type.Optional(Type.String({ description: 'Explicit selection instead of offset/limit: "3", "1-12", "1,4,7-9"' })),
+			layout: Type.Optional(Type.Boolean({ description: "Keep visual layout with spaces (default true; false reflows text)" })),
+			max_chars: Type.Optional(Type.Number({ description: `Output budget (default ${DEFAULT_MAX_CHARS})` })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const cwd = ctx.cwd ?? process.cwd();
+			const resolved = path.isAbsolute(params.path) ? params.path : path.resolve(cwd, params.path);
+			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? DEFAULT_MAX_CHARS));
+
+			try {
+				const info = await stat(resolved);
+				if (!info.isFile()) {
+					return { content: [{ type: "text" as const, text: `${params.path}: not a regular file` }], details: { error: "not-a-file" } };
+				}
+				if (info.size > MAX_DOCUMENT_BYTES) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `${params.path}: ${(info.size / 1024 / 1024).toFixed(1)} MiB is above the ${MAX_DOCUMENT_BYTES / 1024 / 1024} MiB limit. Read it in page windows (\`offset\`/\`limit\`) is still the only safe option — the size guard applies to the whole file, so ask the user to split it.`,
+							},
+						],
+						details: { error: "too-large", bytes: info.size },
+					};
+				}
+			} catch {
+				return { content: [{ type: "text" as const, text: `${params.path}: NOT FOUND` }], details: { error: "ENOENT" } };
+			}
+
+			let pages: number[];
+			try {
+				pages = parsePageRange(params.pages) ?? pageWindow(params.offset, params.limit);
+			} catch (error) {
+				return { content: [{ type: "text" as const, text: `${params.path}: ${error instanceof Error ? error.message : String(error)}` }], details: { error: "bad-pages" } };
+			}
+
+			let result: Awaited<ReturnType<typeof extractPdfText>>;
+			try {
+				result = await extractPdfText(resolved, pages, params.layout !== false);
+			} catch (error) {
+				return { content: [{ type: "text" as const, text: `${params.path}: ${error instanceof Error ? error.message : String(error)}` }], details: { error: "no-backend" } };
+			}
+
+			if (result.empty) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `${params.path}: no extractable text on pages ${pages[0]}–${pages[pages.length - 1]}${result.totalPages ? ` of ${result.totalPages}` : ""} — this looks like a scanned/image PDF. OCR is not available here; ask the user rather than inventing content.`,
+						},
+					],
+					details: { empty: true, totalPages: result.totalPages, backend: result.backend },
+				};
+			}
+
+			const firstShown = result.firstPage;
+			const lastShown = result.firstPage + result.observedPages - 1;
+			const nextOffset = result.totalPages === undefined && result.observedPages >= pages.length ? result.firstPage + result.observedPages : undefined;
+			const windowLabel = result.observedPages <= 1 ? `page ${firstShown}` : `pages ${firstShown}–${lastShown}`;
+			const totalLabel = result.totalPages ? `of ${result.totalPages}` : nextOffset ? `(document continues; next offset ${nextOffset})` : "";
+			const clipped = clip(result.text, maxChars);
+			const junk = junkRatio(result.text);
+			const header = `${params.path} — PDF, ${windowLabel} ${totalLabel}, ${result.text.length} chars via ${result.backend}${clipped.truncated ? ` (showing ${maxChars})` : ""}`;
+			const warning = junk > 0.05 ? "\n\n[warn] many unmappable characters — this PDF's fonts may be undecodable; retry with layout: false or read the pages you need only." : "";
+			return {
+				content: [{ type: "text" as const, text: `${header}\n\n${clipped.text}${warning}` }],
+				details: {
+					totalPages: result.totalPages,
+					firstPage: firstShown,
+					lastPage: lastShown,
+					nextOffset,
+					chars: result.text.length,
+					backend: result.backend,
+					truncated: clipped.truncated,
+				},
+			};
+		},
+	});
+}
+</file>
+
+<file path="src/tools/read-many.ts">
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const DEFAULT_LINE_LIMIT = 400;
+const DEFAULT_FILE_BYTES = 150_000;
+const DEFAULT_TOTAL_CHARS = 90_000;
+const MAX_PATHS = 30;
+
+function looksBinary(buffer: Buffer): boolean {
+	const probe = buffer.subarray(0, 8000);
+	for (const byte of probe) if (byte === 0) return true;
+	return false;
+}
+
+/**
+ * Read several files in one call with line numbers and a shared character budget.
+ * Replaces the `cat a; cat b; cat c` pattern that costs one round trip per file.
+ */
+export function registerReadMany(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "read_many",
+		label: "Read many files",
+		description:
+			"Read multiple files in a single call. Returns line-numbered contents, skips binaries, reports missing files and directories, and stops when the total budget is spent. Use instead of chaining cat/head per file.",
+		promptSnippet: "Read several files at once (line-numbered, budgeted)",
+		promptGuidelines: [
+			"Use read_many when you need more than one file; it costs one call instead of one per file.",
+			"read_many stops at a total character budget and says which files it skipped — request the rest with a narrower offset/limit instead of re-reading everything.",
+		],
+		parameters: Type.Object({
+			paths: Type.Array(Type.String(), { description: `Files to read (${MAX_PATHS} max), absolute or relative to cwd` }),
+			offset: Type.Optional(Type.Number({ description: "First line to return, 1-based (applies to every file)" })),
+			limit: Type.Optional(Type.Number({ description: `Max lines per file (default ${DEFAULT_LINE_LIMIT})` })),
+			start_line: Type.Optional(Type.Number({ description: "Alias for `offset` (takes precedence when given)" })),
+			end_line: Type.Optional(Type.Number({ description: "Last line to return, inclusive; overrides `limit`" })),
+			max_bytes: Type.Optional(Type.Number({ description: `Max bytes per file (default ${DEFAULT_FILE_BYTES})` })),
+			total_chars: Type.Optional(Type.Number({ description: `Total output budget in characters (default ${DEFAULT_TOTAL_CHARS})` })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const cwd = ctx.cwd ?? process.cwd();
+			const requested = (params.paths ?? []).slice(0, MAX_PATHS);
+			const offset = Math.max(1, Math.floor(params.start_line ?? params.offset ?? 1));
+			const limit = Math.max(1, Math.floor(params.limit ?? DEFAULT_LINE_LIMIT));
+			// `end_line` (dsh-ops spelling) wins over `limit` when both are present.
+			const perFileLimit = params.end_line !== undefined ? Math.max(1, Math.floor(params.end_line) - offset + 1) : limit;
+			const maxBytes = Math.max(1000, Math.floor(params.max_bytes ?? DEFAULT_FILE_BYTES));
+			const totalChars = Math.max(2000, Math.floor(params.total_chars ?? DEFAULT_TOTAL_CHARS));
+
+			const chunks: string[] = [];
+			let used = 0;
+			const skipped: string[] = [];
+
+			for (const [index, raw] of requested.entries()) {
+				const display = raw;
+				const resolved = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+				let header: string;
+				let body = "";
+				try {
+					const info = await stat(resolved);
+					if (info.isDirectory()) {
+						header = `### ${display} :: directory (use the ls or find tool)`;
+					} else if (info.size > maxBytes) {
+						const full = await readFile(resolved);
+						if (looksBinary(full)) {
+							header = `### ${display} :: binary, skipped (${info.size} bytes)`;
+						} else {
+							const lines = full.toString("utf8").split(/\r?\n/);
+							const from = offset;
+							const to = Math.min(lines.length, from + perFileLimit - 1);
+							header = `### ${display} :: lines ${from}-${to} of ${lines.length} (file is ${info.size} bytes, capped)`;
+							body = lines.slice(from - 1, to).join("\n");
+						}
+					} else {
+						const buffer = await readFile(resolved);
+						if (looksBinary(buffer)) {
+							header = `### ${display} :: binary, skipped (${buffer.length} bytes)`;
+						} else {
+							const lines = buffer.toString("utf8").split(/\r?\n/);
+							const from = offset;
+							const to = Math.min(lines.length, from + perFileLimit - 1);
+							const truncated = from > 1 || to < lines.length;
+							header = `### ${display} :: lines ${from}-${to} of ${lines.length}${truncated ? " (truncated)" : ""}`;
+							body = lines.slice(from - 1, to).join("\n");
+						}
+					}
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+					header = `### ${display} :: ${code === "ENOENT" ? "NOT FOUND" : `failed (${code})`}`;
+				}
+
+				const block = body ? `${header}\n${body}` : header;
+				const remaining = totalChars - used;
+				if (block.length > remaining) {
+					if (remaining > 200) chunks.push(`${block.slice(0, remaining)}\n... [budget reached mid-file]`);
+					skipped.push(...requested.slice(index).map((p) => p));
+					break;
+				}
+				chunks.push(block);
+				used += block.length + 1;
+			}
+
+			const footer = skipped.length ? `\n\n[budget exhausted: ${skipped.length} file(s) not read — ${skipped.join(", ")}]` : "";
+			return {
+				content: [{ type: "text" as const, text: `${chunks.join("\n\n")}${footer}` }],
+				details: { files: requested.length, read: chunks.length, chars: used },
+			};
+		},
+	});
+}
+</file>
+
+<file path="src/index.ts">
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { describeDecision, inspectBash, inspectPowerShell } from "./guard.ts";
+import { formatFacts, probeHost, type HostFacts } from "./probe.ts";
+import { buildWindowsPromptSection } from "./prompt.ts";
+import { registerDiffFiles } from "./tools/diff.ts";
+import { registerReadDocx } from "./tools/docx.ts";
+import { registerReadPdf } from "./tools/pdf.ts";
+import { registerReadMany } from "./tools/read-many.ts";
+import { registerReadTable } from "./tools/table.ts";
+import { registerWinEnv } from "./tools/win-env.ts";
+
+/** Tools that already exist in pi but are not activated by default; Windows work needs them. */
+const ACTIVATE = ["powershell", "grep", "find", "ls"];
+
+export default function piOps(pi: ExtensionAPI) {
+	pi.registerFlag("no-win-guard", {
+		description: "Disable the pi-ops Windows command guard (Linux-only command blocking)",
+		type: "boolean",
+		default: false,
+	});
+
+	let factsPromise: Promise<HostFacts> | undefined;
+	let cachedCwd = process.cwd();
+
+	const getFacts = (refresh = false): Promise<HostFacts> => {
+		if (refresh || !factsPromise) {
+			factsPromise = probeHost(cachedCwd).catch((error) => {
+				// A failed probe must not break the session: degrade to the bare minimum.
+				return {
+					osVersion: `${process.platform} ${process.getSystemVersion?.() ?? ""}`.trim(),
+					arch: process.arch,
+					uiLocale: "",
+					ansiCodePage: "",
+					bashVersion: "",
+					bashKind: "unknown",
+					pwshVersion: "",
+					pwshPath: "",
+					tools: {},
+					missing: [],
+					stubs: [],
+					drives: [],
+					home: process.env.USERPROFILE?.replace(/\\/g, "/") ?? "",
+					cwdHint: cachedCwd,
+					probedAt: new Date().toISOString(),
+					probeError: String(error instanceof Error ? error.message : error),
+				} as HostFacts;
+			});
+		}
+		return factsPromise;
+	};
+
+	const guardEnabled = (): boolean => process.env.PI_OPS_GUARD !== "off" && pi.getFlag("no-win-guard") !== true;
+
+	registerWinEnv(pi, getFacts);
+	registerReadMany(pi);
+	registerReadPdf(pi);
+	registerReadDocx(pi);
+	registerReadTable(pi);
+	registerDiffFiles(pi);
+
+	pi.on("session_start", async (_event, ctx) => {
+		cachedCwd = ctx.cwd ?? process.cwd();
+		factsPromise = undefined;
+
+		// Activate the built-in tools Windows work needs (idempotent, never removes anything).
+		if (process.env.PI_OPS_NO_ACTIVATE !== "1") {
+			const available = new Set(pi.getAllTools().map((tool) => tool.name));
+			const active = pi.getActiveTools();
+			const missing = ACTIVATE.filter((name) => available.has(name) && !active.includes(name));
+			if (missing.length) pi.setActiveTools([...active, ...missing]);
+		}
+
+		// Warm the probe so the first command does not pay for it.
+		void getFacts();
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		try {
+			const facts = await getFacts();
+			event.systemPromptOptions.sections.windows_environment = buildWindowsPromptSection(facts);
+		} catch {
+			// Prompt enrichment is best effort.
+		}
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		if (!guardEnabled()) return;
+		if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+
+		let facts: HostFacts;
+		try {
+			facts = await getFacts();
+		} catch {
+			return;
+		}
+
+		const command = String((event.input as { command?: unknown }).command ?? "");
+		if (!command.trim()) return;
+
+		const decision = event.toolName === "bash" ? inspectBash(command, facts) : inspectPowerShell(command, facts);
+		if (decision.kind === "allow") return;
+
+		const summary = describeDecision(decision);
+		if (decision.kind === "rewrite") {
+			(event.input as { command?: string }).command = decision.command;
+			if (ctx.hasUI && summary) ctx.ui.notify(`pi-ops: ${summary}`, "warning");
+			return;
+		}
+
+		if (ctx.hasUI && summary) ctx.ui.notify(`pi-ops blocked \`${command.split("\n")[0].slice(0, 60)}\``, "warning");
+		return { block: true, reason: decision.reason };
+	});
+
+	pi.registerCommand("winenv", {
+		description: "Show the probed Windows environment report",
+		async handler(_args, ctx) {
+			const facts = await getFacts(true);
+			pi.sendMessage({ customType: "pi-ops-env", content: formatFacts(facts), display: true });
+			ctx.ui?.notify?.("pi-ops: environment re-probed", "info");
+		},
+	});
+}
+</file>
+
+<file path="test/parity.test.mjs">
+// Parity tests: exercise the real registered tools through a stub ExtensionAPI.
+// Run: node test/parity.test.mjs
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+
+const jiti = createJiti(import.meta.url, {
+	// The host provides these at runtime; point jiti at the installed copies for tests.
+	alias: { typebox: "C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/typebox/build/index.mjs" },
+});
+const CWD = "C:/dev/pi-ops";
+const FIXTURES = `${CWD}/test/fixtures`;
+
+// A stub is enough: every register* function only calls pi.registerTool.
+function loadTool(module, register) {
+	const tools = {};
+	const stub = { registerTool: (tool) => (tools[tool.name] = tool), on() {}, registerCommand() {}, registerShortcut() {}, registerFlag() {} };
+	register(stub);
+	return tools[Object.keys(tools)[0]];
+}
+
+const readMany = loadTool("read-many", (await jiti.import(`${CWD}/src/tools/read-many.ts`)).registerReadMany);
+const readPdf = loadTool("pdf", (await jiti.import(`${CWD}/src/tools/pdf.ts`)).registerReadPdf);
+const readDocx = loadTool("docx", (await jiti.import(`${CWD}/src/tools/docx.ts`)).registerReadDocx);
+const diffFiles = loadTool("diff", (await jiti.import(`${CWD}/src/tools/diff.ts`)).registerDiffFiles);
+
+const ctx = { cwd: CWD };
+const run = (tool, params) => tool.execute("test", params, undefined, undefined, ctx);
+const textOf = (result) => result.content.map((part) => part.text ?? "").join("\n");
+
+let checks = 0;
+let failures = 0;
+async function check(name, fn) {
+	checks++;
+	try {
+		await fn();
+		console.log(`  ok  ${name}`);
+	} catch (error) {
+		failures++;
+		console.error(`FAIL  ${name}\n      ${error.message}`);
+	}
+}
+
+const DOCX = `${FIXTURES}/sample.docx`;
+const PDF = `${FIXTURES}/sample.pdf`;
+
+// --- read_docx paging (dsh-ops: offset/limit + nextOffset) ---------------
+await check("read_docx reports total blocks and a nextOffset", async () => {
+	const result = await run(readDocx, { path: DOCX, limit: 1 });
+	assert.match(textOf(result), /Word document, block 1 of \d+/);
+	assert.match(textOf(result), /nextOffset 2/);
+	assert.equal(result.details.offset, 1);
+	assert.equal(result.details.shown, 1);
+	assert.ok(result.details.nextOffset > 1);
+});
+
+await check("read_docx continues exactly where it left off", async () => {
+	const first = await run(readDocx, { path: DOCX, limit: 1 });
+	const second = await run(readDocx, { path: DOCX, offset: first.details.nextOffset, limit: 1 });
+	assert.ok(!textOf(second).includes(textOf(first).split("\n\n").pop().trim().slice(0, 20)), "page 2 must not repeat page 1");
+	assert.equal(second.details.offset, first.details.nextOffset);
+});
+
+await check("read_docx rejects a zip that is not a Word document", async () => {
+	const result = await run(readDocx, { path: `${FIXTURES}/not-a-doc.docx` });
+	assert.match(textOf(result), /not a Word document/);
+	assert.equal(result.details.error, "not-docx");
+});
+
+await check("read_docx explains that legacy .doc is unsupported", async () => {
+	const result = await run(readDocx, { path: `${FIXTURES}/legacy.doc` });
+	assert.equal(result.details.error, "legacy-doc");
+	assert.match(textOf(result), /soffice --convert-to docx/);
+});
+
+// --- read_pdf paging (dsh-ops: page windows + continuation) --------------
+await check("read_pdf labels the page window and reports nextOffset", async () => {
+	const result = await run(readPdf, { path: PDF, offset: 1, limit: 1 });
+	assert.match(textOf(result), /PDF, page 1/);
+	assert.match(textOf(result), /--- page 1 ---/);
+	assert.ok(result.details.nextOffset === 2, `expected nextOffset 2, got ${result.details.nextOffset}`);
+});
+
+await check("read_pdf reads a later window without restarting", async () => {
+	const result = await run(readPdf, { path: PDF, offset: 2, limit: 1 });
+	assert.match(textOf(result), /--- page 2 ---/);
+	assert.ok(!textOf(result).includes("--- page 1 ---"));
+});
+
+await check("read_pdf honours an explicit pages list", async () => {
+	const result = await run(readPdf, { path: PDF, pages: "1" });
+	assert.equal(result.details.firstPage, 1);
+	assert.equal(result.details.lastPage, 1);
+});
+
+// --- diff_files preview mode (dsh-ops: diff_content) --------------------
+await check("diff_files previews proposed content with sha/line identity", async () => {
+	const original = readFileSync(`${CWD}/README.md`, "utf8");
+	const result = await run(diffFiles, { a: "README.md", content: `${original}\n<!-- parity check -->\n` });
+	assert.match(textOf(result), /README\.md vs proposed/);
+	assert.match(textOf(result), /sha [0-9a-f]{12}→[0-9a-f]{12}/);
+	assert.match(textOf(result), /\+\d+ -\d+|1 hunk/);
+	assert.ok(result.details.added >= 1);
+});
+
+await check("diff_files preview reports identical content as no differences", async () => {
+	const original = readFileSync(`${CWD}/README.md`, "utf8");
+	const result = await run(diffFiles, { a: "README.md", content: original });
+	assert.match(textOf(result), /no differences/);
+	assert.equal(result.details.hunks, 0);
+});
+
+await check("diff_files still diffs two files", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-parity-"));
+	writeFileSync(path.join(dir, "a.txt"), "one\ntwo\n");
+	writeFileSync(path.join(dir, "b.txt"), "one\nTWO\n");
+	const result = await run(diffFiles, { a: path.join(dir, "a.txt"), b: path.join(dir, "b.txt") });
+	assert.match(textOf(result), /a\.txt vs .*b\.txt/);
+	assert.equal(result.details.added, 1);
+	assert.equal(result.details.removed, 1);
+});
+
+await check("diff_files rejects ambiguous b+content", async () => {
+	const result = await run(diffFiles, { a: "README.md", b: "package.json", content: "x" });
+	assert.equal(result.details.error, "ambiguous-input");
+});
+
+// --- read_many line ranges (dsh-ops: start_line/end_line) ---------------
+await check("read_many honours start_line/end_line", async () => {
+	const result = await run(readMany, { paths: [`${CWD}/package.json`], start_line: 2, end_line: 3 });
+	const lines = textOf(result).split("\n");
+	assert.equal(lines.length, 3, `expected header + 2 lines, got ${lines.length}`);
+	assert.match(lines[1], /"name"/);
+	assert.match(lines[2], /"version"/);
+	assert.match(lines[0], /lines 2-3 of \d+/);
+});
+
+await check("read_many reads several files in one call", async () => {
+	const result = await run(readMany, { paths: [`${CWD}/package.json`, `${CWD}/README.md`, `${CWD}/src/index.ts`] });
+	assert.equal(result.details.read, 3);
+	assert.match(textOf(result), /### .*package\.json/);
+	assert.match(textOf(result), /### .*README\.md/);
+	assert.match(textOf(result), /### .*src\/index\.ts/);
+});
+
+const tableCore = await jiti.import(`${CWD}/src/tools/table-core.ts`);
+const readTable = loadTool("table", (await jiti.import(`${CWD}/src/tools/table.ts`)).registerReadTable);
+
+// --- read_table (dsh-ops: csv/tsv with encoding + header + paging) -------
+await check("decodeText honours a UTF-16LE BOM", async () => {
+	const buffer = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("héllo,world\r\n1,2\r\n", "utf16le")]);
+	const decoded = tableCore.decodeText(buffer);
+	assert.equal(decoded.encoding, "utf-16le");
+	assert.equal(decoded.hadBom, true);
+	assert.match(decoded.text, /héllo,world/);
+});
+
+await check("parseDelimited keeps quoted newlines and escaped quotes", async () => {
+	const records = tableCore.parseDelimited('a,"b,c","say ""hi""\nnext"\r\n1,2,3\r\n', ",");
+	assert.equal(records.length, 2);
+	assert.deepEqual(records[0], ["a", "b,c", 'say "hi"\nnext']);
+	assert.deepEqual(records[1], ["1", "2", "3"]);
+});
+
+await check("pageTable reports header, range and nextOffset", async () => {
+	const records = [
+		["id", "name"],
+		["1", "a"],
+		["2", "b"],
+		["3", "c"],
+	];
+	const first = tableCore.pageTable(records, true, 1, 2);
+	assert.deepEqual(first.columns, ["id", "name"]);
+	assert.equal(first.total, 3);
+	assert.equal(first.nextOffset, 3);
+	assert.deepEqual(first.rows.map((row) => row.row), [1, 2]);
+	const last = tableCore.pageTable(records, true, 3, 2);
+	assert.equal(last.nextOffset, undefined);
+	assert.equal(last.rows.length, 1);
+});
+
+await check("read_table reads a UTF-16LE CSV end to end", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-table-"));
+	const file = path.join(dir, "data.csv");
+	writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("id,name\r\n1,alpha\r\n2,beta\r\n3,gamma\r\n", "utf16le")]));
+	const result = await run(readTable, { path: file, limit: 2 });
+	assert.match(textOf(result), /encoding utf-16le/);
+	assert.match(textOf(result), /rows 1–2 of 3/);
+	assert.match(textOf(result), /nextOffset 3/);
+	assert.match(textOf(result), /\| 1 \| alpha \|/);
+	assert.equal(result.details.columns, 2);
+	const next = await run(readTable, { path: file, offset: 3 });
+	assert.match(textOf(next), /gamma/);
+	assert.equal(next.details.nextOffset, undefined);
+});
+
+await check("read_table warns when the bytes are not UTF-8", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-gbk-"));
+	const file = path.join(dir, "gbk.csv");
+	// 0xC4 0xE3 0xBA 0xC3 is "你好" in GBK/936 and invalid UTF-8.
+	writeFileSync(file, Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x32, 0x0a]));
+	const result = await run(readTable, { path: file });
+	assert.match(textOf(result), /probably ANSI\/GBK/);
+});
+
+await check("read_table treats TSV paths as tab-delimited", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-tsv-"));
+	const file = path.join(dir, "data.tsv");
+	writeFileSync(file, "a\tb\n1\t2\n");
+	const result = await run(readTable, { path: file });
+	assert.match(textOf(result), /delimiter "\\t"/);
+	assert.match(textOf(result), /\| 1 \| 1 \| 2 \|/);
+});
+
+const pdfCore = await jiti.import(`${CWD}/src/tools/pdf-core.ts`);
+
+// --- pdftotext discovery (Windows PATH lacks Git's mingw64/bin) ---------
+await check("resolvePdftotext finds Git's binary even without it on PATH", async () => {
+	const savedPath = process.env.PATH;
+	const savedLocalAppData = process.env.LOCALAPPDATA;
+	process.env.PATH = "C:/Windows/system32";
+	pdfCore.resetPdftotextCache();
+	try {
+		const resolved = await pdfCore.resolvePdftotext();
+		assert.ok(resolved, "expected a pdftotext binary to be discovered");
+		assert.match(resolved, /pdftotext(\.exe)?$/i);
+		if (process.platform === "win32") assert.ok(path.isAbsolute(resolved), `expected an absolute Windows path, got ${resolved}`);
+	} finally {
+		process.env.PATH = savedPath;
+		process.env.LOCALAPPDATA = savedLocalAppData;
+		pdfCore.resetPdftotextCache();
+	}
+});
+
+await check("extractPdfText prefers pdftotext over the pypdf fallback", async () => {
+	const result = await pdfCore.extractPdfText(`${FIXTURES}/sample.pdf`, [1]);
+	assert.equal(result.backend, "pdftotext");
+	assert.match(result.text, /Hello pi-ops PDF/);
+});
+
+await check("diff_files preview labels a/ as the current file and b/ as proposed", async () => {
+	const original = readFileSync(`${CWD}/README.md`, "utf8");
+	const result = await run(diffFiles, { a: "README.md", content: `${original}\n<!-- parity check -->\n` });
+	const text = textOf(result);
+	assert.match(text, /^--- README\.md$/m, "minus lines come from the current file");
+	assert.match(text, /^\+\+\+ proposed$/m, "plus lines come from the proposed content");
+	assert.match(text, /^\+<!-- parity check -->$/m);
+});
+
+console.log(`\n${checks - failures}/${checks} parity checks passed`);
+if (failures) process.exit(1);
+</file>
+
+<file path="test/tools.test.mjs">
+// Tests for the PDF / DOCX / diff tools. Run: node test/tools.test.mjs
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+
+const jiti = createJiti(import.meta.url);
+const CWD = "C:/dev/pi-ops";
+const pdf = await jiti.import(`${CWD}/src/tools/pdf-core.ts`);
+const docx = await jiti.import(`${CWD}/src/tools/docx-core.ts`);
+const diff = await jiti.import(`${CWD}/src/tools/diff-core.ts`);
+const text = await jiti.import(`${CWD}/src/tools/text.ts`);
+
+let checks = 0;
+function check(name, fn) {
+	checks++;
+	try {
+		fn();
+	} catch (error) {
+		console.error(`FAIL ${name}`);
+		throw error;
+	}
+}
+async function checkAsync(name, fn) {
+	checks++;
+	try {
+		await fn();
+	} catch (error) {
+		console.error(`FAIL ${name}`);
+		throw error;
+	}
+}
+
+// --- page range parsing -------------------------------------------------
+check("parsePageRange single", () => assert.deepEqual(pdf.parsePageRange("3"), [3]));
+check("parsePageRange range", () => assert.deepEqual(pdf.parsePageRange("1-3"), [1, 2, 3]));
+check("parsePageRange mixed + dedupe", () => assert.deepEqual(pdf.parsePageRange("1,4,7-9,9"), [1, 4, 7, 8, 9]));
+check("parsePageRange also accepts en dash", () => assert.deepEqual(pdf.parsePageRange("2–4"), [2, 3, 4]));
+check("parsePageRange empty -> undefined", () => assert.equal(pdf.parsePageRange("  "), undefined));
+check("parsePageRange rejects garbage", () => assert.throws(() => pdf.parsePageRange("abc"), /invalid page/));
+check("parsePageRange rejects inverted range", () => assert.throws(() => pdf.parsePageRange("5-2"), /invalid page range/));
+
+// --- page labelling ----------------------------------------------------
+check("labelPages numbers pages", () => {
+	const out = pdf.labelPages("first\fsecond\f", 4);
+	assert.match(out, /--- page 4 ---\nfirst/);
+	assert.match(out, /--- page 5 ---\nsecond/);
+});
+check("labelPages leaves single page unlabelled", () => {
+	assert.equal(pdf.labelPages("only page\n\f", 1), "only page");
+});
+
+// --- real pdftotext on the fixture -------------------------------------
+await checkAsync("extractPdfText reads whole fixture", async () => {
+	const result = await pdf.extractPdfText(`${CWD}/test/fixtures/sample.pdf`);
+	assert.equal(result.backend, "pdftotext");
+	assert.equal(result.empty, false);
+	assert.equal(result.totalPages, 2);
+	assert.equal(result.observedPages, 2);
+	assert.equal(result.firstPage, 1);
+	assert.match(result.text, /Hello pi-ops PDF/);
+	assert.match(result.text, /Second page here/);
+	assert.match(result.text, /--- page 1 ---/);
+});
+await checkAsync("extractPdfText honours page range", async () => {
+	const result = await pdf.extractPdfText(`${CWD}/test/fixtures/sample.pdf`, [2]);
+	assert.match(result.text, /--- page 2 ---/);
+	assert.match(result.text, /Second page here/);
+	assert.doesNotMatch(result.text, /Hello pi-ops PDF/);
+});
+await checkAsync("extractPdfText reflow mode works", async () => {
+	const result = await pdf.extractPdfText(`${CWD}/test/fixtures/sample.pdf`, undefined, false);
+	assert.match(result.text, /Hello pi-ops PDF/);
+});
+
+// --- docx --------------------------------------------------------------
+check("readZipEntries inflates a deflated entry", () => {
+	const entries = docx.readZipEntries(readFileSync(`${CWD}/test/fixtures/sample.docx`), ["word/document.xml"]);
+	assert.ok(entries.get("word/document.xml").toString("utf8").includes("Quarterly report"));
+});
+check("readZipEntries ignores unrequested entries", () => {
+	const entries = docx.readZipEntries(readFileSync(`${CWD}/test/fixtures/sample.docx`), ["word/header1.xml"]);
+	assert.deepEqual([...entries.keys()], ["word/header1.xml"]);
+});
+check("readZipEntries rejects non-zip", () => assert.throws(() => docx.readZipEntries(Buffer.from("not a zip at all, just text"), ["x"]), /not a zip/));
+
+const xml = docx.readZipEntries(readFileSync(`${CWD}/test/fixtures/sample.docx`), ["word/document.xml"]).get("word/document.xml").toString("utf8");
+const body = docx.docxXmlToText(xml);
+check("docx paragraphs split", () => assert.match(body, /^Quarterly report$/m));
+check("docx joins runs in one paragraph", () => assert.match(body, /Chapter 1 — Windows notes/));
+check("docx keeps tabs", () => assert.match(body, /Windows notes\ttabbed/));
+check("docx renders table rows as pipes", () => assert.match(body, /^Metric \| Value$/m));
+check("docx keeps a row on one line", () => assert.match(body, /^Retries \| 7$/m));
+check("docx keeps CJK", () => assert.match(body, /中文段落：命令执行失败/));
+check("docx decodes entities", () => assert.match(body, /& more/));
+check("docx drops deleted revisions", () => assert.doesNotMatch(body, /deleted revision text/));
+check("docx keeps surviving text after deletion", () => assert.match(body, /kept text/));
+check("docx strips all tags", () => assert.doesNotMatch(body, /<w:/));
+
+// --- diff --------------------------------------------------------------
+check("summarizeDiff counts hunks and lines", () => {
+	const stats = diff.summarizeDiff(["@@ -1,2 +1,3 @@", " context", "-old", "+new", "+extra", "--- a/x", "+++ b/x"].join("\n"));
+	assert.deepEqual(stats, { hunks: 1, added: 2, removed: 1 });
+});
+check("relabelDiff rewrites headers", () => {
+	const out = diff.relabelDiff(["diff --git a/tmp-1 b/tmp-2", "--- tmp-1", "+++ file.ts", "@@ -1 +1 @@"].join("\n"), "HEAD", "file.ts");
+	assert.match(out, /^diff --git a\/HEAD b\/file\.ts$/m);
+	assert.match(out, /^--- HEAD$/m);
+	assert.match(out, /^\+\+\+ file\.ts$/m);
+});
+check("relabelDiff leaves hunk content alone", () => {
+	assert.match(diff.relabelDiff("@@ -1 +1 @@\n-old\n+new", "HEAD", "f.ts"), /-old\n\+new/);
+});
+
+const repo = mkdtempSync(path.join(tmpdir(), "pi-ops-diff-"));
+await checkAsync("stashHeadVersion returns the committed text", async () => {
+	const file = path.join(repo, "a.txt");
+	writeFileSync(file, "one\n");
+	const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+	git("init", "-q");
+	git("config", "user.email", "test@example.com");
+	git("config", "user.name", "test");
+	git("add", ".");
+	git("commit", "-q", "-m", "first");
+	writeFileSync(file, "two\n");
+	const stashed = await diff.stashHeadVersion(file);
+	assert.equal(readFileSync(stashed.tempPath, "utf8"), "one\n");
+	assert.match(stashed.reloadedFrom, /HEAD:a\.txt$/);
+});
+await checkAsync("stashHeadVersion explains a missing HEAD version", async () => {
+	const file = path.join(repo, "untracked.txt");
+	writeFileSync(file, "x\n");
+	await assert.rejects(() => diff.stashHeadVersion(file), /HEAD has no version/);
+});
+await checkAsync("stashHeadVersion explains a non-repo", async () => {
+	const stray = mkdtempSync(path.join(tmpdir(), "pi-ops-norepo-"));
+	const file = path.join(stray, "x.txt");
+	writeFileSync(file, "x\n");
+	await assert.rejects(() => diff.stashHeadVersion(file), /not inside a git repository/);
+});
+
+// --- shared helpers ----------------------------------------------------
+check("clip leaves short text alone", () => {
+	const result = text.clip("hello", 100);
+	assert.equal(result.truncated, false);
+	assert.equal(result.text, "hello");
+});
+check("clip keeps head and tail with a marker", () => {
+	const result = text.clip("A".repeat(50) + "B".repeat(50), 40);
+	assert.equal(result.truncated, true);
+	assert.equal(result.originalChars, 100);
+	assert.match(result.text, /characters cut/);
+	assert.ok(result.text.startsWith("A"));
+	assert.ok(result.text.endsWith("B"));
+});
+check("junkRatio ignores clean text", () => assert.equal(text.junkRatio("clean ascii"), 0));
+check("junkRatio flags replacement chars", () => assert.ok(text.junkRatio("\uFFFD\uFFFD\uFFFDabc") > 0.4));
+
+console.log(`tools.test.mjs: ${checks} checks passed`);
+</file>
+
+<file path=".gitignore">
+node_modules/
+dist/
+*.log
+.DS_Store
+*.tgz
+</file>
+
+<file path="src/tools/diff.ts">
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFileText } from "./exec.ts";
+import { clip } from "./text.ts";
+import { lineCount, relabelDiff, shortHash, stashHeadVersion, summarizeDiff } from "./diff-core.ts";
+
+async function writeTemp(prefix: string, content: string): Promise<string> {
+	const file = path.join(os.tmpdir(), `pi-ops-diff-${prefix}-${process.pid}-${Date.now()}.txt`);
+	await writeFile(file, content, "utf8");
+	return file;
+}
+
+export function registerDiffFiles(pi: ExtensionAPI): void {
+	pi.registerTool({
+		name: "diff_files",
+		label: "Diff files",
+		description:
+			"Unified diff of two files, of one file against its committed HEAD version (pass only `a`), or of a file against proposed replacement content (`a` + `content`, i.e. preview a write before performing it). Prints a hunk/± summary first, then the diff, with sha256/line-count identity so an unchanged file is reported instead of guessed at. Uses `git diff --no-index` with a `diff -u` fallback; read-only.",
+		promptSnippet: "Unified diff: two files, working copy vs HEAD, or proposed content",
+		promptGuidelines: [
+			"Use diff_files instead of reading both files in full or piping `git diff` output through the shell.",
+			"Pass only `a` to see what changed in a file since its last commit.",
+			"Pass `a` + `content` to preview an edit before writing it — cheaper and safer than writing and re-reading.",
+		],
+		parameters: Type.Object({
+			a: Type.String({ description: "First file; with `b` and `content` omitted this is the working copy compared against HEAD" }),
+			b: Type.Optional(Type.String({ description: "Second file (omit to compare `a` with its HEAD version)" })),
+			content: Type.Optional(Type.String({ description: "Proposed new content for `a` — previews the diff a write would make (mutually exclusive with `b`)" })),
+			context: Type.Optional(Type.Number({ description: "Context lines per hunk (default 3, max 50)" })),
+			ignore_whitespace: Type.Optional(Type.Boolean({ description: "Ignore whitespace-only changes (default false)" })),
+			ignore_eol: Type.Optional(Type.Boolean({ description: "Ignore CRLF/LF-only differences (default false)" })),
+			max_chars: Type.Optional(Type.Number({ description: "Output budget (default 20000)" })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const cwd = ctx.cwd ?? process.cwd();
+			const resolve = (input: string) => (path.isAbsolute(input) ? input : path.resolve(cwd, input));
+			const after = resolve(params.a);
+			const contextLines = Math.max(0, Math.min(50, Math.floor(params.context ?? 3)));
+			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? 20_000));
+			const previewing = params.content !== undefined;
+			if (previewing && params.b !== undefined) {
+				return { content: [{ type: "text" as const, text: "diff_files: pass either `b` or `content`, not both." }], details: { error: "ambiguous-input" } };
+			}
+			const beforeLabel = previewing ? "proposed" : (params.b ?? "HEAD");
+
+			const tempPaths: string[] = [];
+			let before: string;
+			let afterPath: string;
+			let identity: string | undefined;
+			try {
+				if (previewing) {
+					// Diff the on-disk file against a temp copy of the proposed content: same shape as
+					// a real write, so the preview cannot drift from what the write would do.
+					before = after;
+					afterPath = await writeTemp("proposed", params.content!);
+					tempPaths.push(afterPath);
+					const current = await readFile(after, "utf8").catch(() => "");
+					identity = `sha ${shortHash(current)}→${shortHash(params.content!)} (${lineCount(current)}→${lineCount(params.content!)} lines)`;
+				} else if (params.b) {
+					before = resolve(params.b);
+					afterPath = after;
+				} else {
+					const stashed = await stashHeadVersion(after);
+					tempPaths.push(stashed.tempPath);
+					before = stashed.tempPath;
+					afterPath = after;
+				}
+			} catch (error) {
+				return { content: [{ type: "text" as const, text: `${params.a}: ${error instanceof Error ? error.message : String(error)}` }], details: { error: "no-head" } };
+			}
+
+			const flags = [
+				...(params.ignore_whitespace ? ["--ignore-all-space"] : []),
+				...(params.ignore_eol ? ["--ignore-cr-at-eol"] : []),
+			];
+			let run = await execFileText("git", ["diff", "--no-index", "--no-color", `--unified=${contextLines}`, ...flags, "--", before, afterPath], 60_000);
+			if (run.code > 1 && /not recognized|not found|No such file/i.test(run.stderr)) {
+				run = await execFileText("diff", [...(params.ignore_whitespace ? ["-w"] : []), `-U${contextLines}`, before, afterPath], 60_000);
+			}
+			await Promise.all(tempPaths.map((file) => unlink(file).catch(() => undefined)));
+
+			const label = `${params.a} vs ${beforeLabel}`;
+			// git diff names the on-disk file first and the temp/baseline second; in preview mode that
+			// means a/ is the CURRENT file and b/ is the PROPOSED content, so the labels must follow
+			// the argument order or the `-`/`+` lines read backwards.
+			const labels: [string, string] = previewing ? [params.a, beforeLabel] : [beforeLabel, params.a];
+			if (run.code > 1) {
+				return { content: [{ type: "text" as const, text: `${label}: diff failed (exit ${run.code}) ${run.stderr.trim()}` }], details: { error: "diff-failed" } };
+			}
+			const raw = relabelDiff(run.stdout.replace(/\r\n/g, "\n"), ...labels);
+			if (run.code === 0 && !raw.trim()) {
+				return { content: [{ type: "text" as const, text: `${label}: no differences${identity ? ` (${identity})` : ""}.` }], details: { hunks: 0, added: 0, removed: 0 } };
+			}
+
+			const stats = summarizeDiff(raw);
+			const clipped = clip(raw, maxChars);
+			const header = `${label}${identity ? ` [${identity}]` : ""} — ${stats.hunks} hunk(s), +${stats.added} -${stats.removed}${clipped.truncated ? `, diff is ${clipped.originalChars} chars (showing ${maxChars})` : ""}`;
+			return {
+				content: [{ type: "text" as const, text: `${header}\n\n${clipped.text}` }],
+				details: { ...stats, truncated: clipped.truncated },
+			};
+		},
+	});
+}
+</file>
+
+<file path="src/tools/pdf-core.ts">
+import { execFileText } from "./exec.ts";
+import { clip, junkRatio } from "./text.ts";
+
+/** Page window bounds, mirroring dsh-ops' read_pdf contract (default 10, hard cap 32 per call). */
+export const PDF_DEFAULT_PAGES = 10;
+export const PDF_MAX_PAGES_PER_CALL = 32;
+/** Refuse absurd inputs instead of loading hundreds of megabytes into memory. */
+export const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
+
+/** Convert an offset/limit window (1-based, like dsh-ops) into an explicit page list. */
+export function pageWindow(offset: number | undefined, limit: number | undefined): number[] {
+	const start = Math.max(1, Math.floor(offset ?? 1));
+	const count = Math.min(PDF_MAX_PAGES_PER_CALL, Math.max(1, Math.floor(limit ?? PDF_DEFAULT_PAGES)));
+	return Array.from({ length: count }, (_, index) => start + index);
+}
+
+/** Parse "3", "1-5", "1,4,7-9" into sorted 1-based page numbers. */
+export function parsePageRange(spec: string | undefined): number[] | undefined {
+	if (!spec || !spec.trim()) return undefined;
+	const pages: number[] = [];
+	for (const part of spec.split(",")) {
+		const piece = part.trim();
+		if (!piece) continue;
+		const range = /^(\d+)\s*[-–:]\s*(\d+)$/.exec(piece);
+		if (range) {
+			const from = Number(range[1]);
+			const to = Number(range[2]);
+			if (from <= 0 || to < from) throw new Error(`invalid page range "${piece}"`);
+			for (let page = from; page <= Math.min(to, from + 300); page++) pages.push(page);
+			continue;
+		}
+		const single = Number(piece);
+		if (!Number.isInteger(single) || single <= 0) throw new Error(`invalid page number "${piece}"`);
+		pages.push(single);
+	}
+	return pages.length ? [...new Set(pages)].sort((left, right) => left - right) : undefined;
+}
+
+/** Turn form-feed-delimited pages into numbered sections so the model can cite pages. */
+export function labelPages(text: string, firstPage: number, alwaysLabel = false): string {
+	const pageTexts = text.split("\f");
+	while (pageTexts.length > 1 && !pageTexts[pageTexts.length - 1]!.trim()) pageTexts.pop();
+	if (pageTexts.length <= 1 && !alwaysLabel) return text.replace(/\f/g, "").replace(/\n{3,}/g, "\n\n").trim();
+	return pageTexts
+		.map((pageText, index) => `--- page ${firstPage + index} ---\n${pageText.replace(/[ \t]+$/gm, "").trim()}`)
+		.join("\n\n")
+		.trim();
+}
+
+export interface PdfExtraction {
+	text: string;
+	backend: "pdftotext" | "pypdf";
+	/** Exact page count when known; undefined when the window filled up, i.e. "at least". */
+	totalPages?: number;
+	observedPages: number;
+	firstPage: number;
+	empty: boolean;
+}
+
+/**
+ * Candidate locations for pdftotext. Git for Windows ships it in mingw64/bin, which is on the
+ * bash tool's PATH but usually NOT on the Windows PATH the extension process inherits.
+ */
+export function pdftotextCandidates(): string[] {
+	const candidates = ["pdftotext"];
+	if (process.platform === "win32") {
+		const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA ? `${process.env.LOCALAPPDATA}\\Programs` : undefined];
+		for (const root of roots) {
+			if (!root) continue;
+			candidates.push(`${root}\\Git\\mingw64\\bin\\pdftotext.exe`, `${root}\\Git\\usr\\bin\\pdftotext.exe`);
+		}
+	}
+	return candidates;
+}
+
+let cachedPdftotext: Promise<string | null> | undefined;
+
+/** Resolve a working pdftotext once per process; null means "fall back to pypdf". */
+export function resolvePdftotext(): Promise<string | null> {
+	if (!cachedPdftotext) {
+		cachedPdftotext = (async () => {
+			for (const candidate of pdftotextCandidates()) {
+				const probe = await execFileText(candidate, ["-v"], 10_000);
+				const banner = `${probe.stdout}${probe.stderr}`;
+				// Xpdf exits 99 for -v; both it and poppler print a version banner with the name.
+				if (/pdftotext version/i.test(banner)) return candidate;
+			}
+			return null;
+		})();
+	}
+	return cachedPdftotext;
+}
+
+/** Forget the resolved binary (used by tests and after installing Git). */
+export function resetPdftotextCache(): void {
+	cachedPdftotext = undefined;
+}
+
+/** Extract PDF text with pdftotext (ships with Git for Windows), falling back to pypdf through uv. */
+export async function extractPdfText(file: string, pages?: number[], layout = true): Promise<PdfExtraction> {
+	const firstPage = pages?.[0] ?? 1;
+	const rangeArgs = pages ? ["-f", String(pages[0]), "-l", String(pages[pages.length - 1])] : [];
+
+	const binary = await resolvePdftotext();
+	const pdftotext = binary ? await execFileText(binary, ["-enc", "UTF-8", ...(layout ? ["-layout"] : []), ...rangeArgs, file, "-"], 60_000) : { code: -1, stdout: "", stderr: "not installed" };
+	if (pdftotext.code === 0) {
+		const raw = pdftotext.stdout.replace(/\r\n/g, "\n");
+		const labelled = labelPages(raw, firstPage, pages !== undefined);
+		// A short window means the window ran past the end, so the total is exact; a full window
+		// only proves the document has at least that many pages.
+		const observed = raw.split("\f").filter((pageText, index, all) => index < all.length - 1 || pageText.trim()).length;
+		const totalPages = pages ? (observed < pages.length ? firstPage + observed - 1 : undefined) : observed;
+		return { text: labelled, backend: "pdftotext", totalPages, observedPages: observed, firstPage, empty: !labelled };
+	}
+
+	// Fallback: python + pypdf, cached by uv (only reached when pdftotext is unavailable).
+	const script = [
+		"import sys",
+		"from pypdf import PdfReader",
+		"reader = PdfReader(sys.argv[1])",
+		"total = len(reader.pages)",
+		"wanted = [int(p) for p in sys.argv[2].split(',') if p] or list(range(1, total + 1))",
+		"parts = []",
+		"for number in wanted:",
+		"    try:",
+		"        parts.append(reader.pages[number - 1].extract_text() or '')",
+		"    except Exception as exc:",
+		"        parts.append('[page %d failed: %s]' % (number, exc))",
+		"sys.stdout.write('\\f'.join(parts))",
+		"sys.stderr.write('PAGES=%d' % total)",
+	].join("\n");
+	const pypdf = await execFileText("uv", ["run", "--no-project", "--quiet", "--with", "pypdf", "python", "-c", script, file, (pages ?? []).join(",")], 180_000);
+	if (pypdf.code === 0) {
+		const total = Number(/PAGES=(\d+)/.exec(pypdf.stderr)?.[1] ?? 0) || undefined;
+		const labelled = labelPages(pypdf.stdout.replace(/\r\n/g, "\n"), firstPage, pages !== undefined);
+		return { text: labelled, backend: "pypdf", totalPages: total, observedPages: labelled ? labelled.split("--- page ").length - 1 : 0, firstPage, empty: !labelled };
+	}
+
+	throw new Error(
+		`no PDF text backend worked — pdftotext: ${pdftotext.stderr.trim() || `exit ${pdftotext.code}`}; pypdf via uv: ${pypdf.stderr.trim().split("\n").slice(-2).join(" ") || `exit ${pypdf.code}`}`,
+	);
+}
+</file>
+
+<file path="package.json">
+{
+  "name": "pi-ops",
+  "version": "0.3.1",
+  "type": "module",
+  "description": "Windows-native ops layer for pi: live host facts in the system prompt, a guard that blocks Linux-only commands before they waste a turn, and budgeted file tools (read_many, read_pdf, read_docx, read_table, diff_files).",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "windows",
+    "powershell",
+    "bash",
+    "pdf",
+    "docx",
+    "csv",
+    "diff"
+  ],
+  "license": "MIT",
+  "author": "geantendormi76",
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node test/guard.test.mjs && node test/tools.test.mjs && node test/parity.test.mjs && node test/smoke.test.mjs",
+    "fixtures": "node test/make-fixtures.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/geantendormi76/pi-ops.git"
+  },
+  "bugs": {
+    "url": "https://github.com/geantendormi76/pi-ops/issues"
+  },
+  "homepage": "https://github.com/geantendormi76/pi-ops#readme",
+  "engines": {
+    "node": ">=20"
+  }
+}
+</file>
+
+<file path="README.md">
+# pi-ops — 让 pi 在 Windows 上不再当 Linux 用
+
+仓库：https://github.com/geantendormi76/pi-ops ｜ 测试：`npm test`（26 条守卫 + 35 条工具）
+
+pi 的 `bash` 工具在 Windows 上走的是 Git bash（MSYS2），而模型默认会输出 Linux 习惯的命令：
+`sudo apt-get install`、`systemctl restart`、`python3`、`/home/user/...`。每一条都会失败一次，
+再重试一次，再解释一次——这才是真正浪费 token 的地方。
+
+`pi-ops` 是一个 pi 扩展包，用三层机制消掉这笔浪费：
+
+| 层 | 机制 | 作用 |
+| --- | --- | --- |
+| 1. 事实注入 | `before_agent_start` → `<windows_environment>` 提示段 | 把本机**实测**出来的信息放进系统提示：Windows 版本、代码页 936(GBK)、bash 种类、pwsh 版本、哪些 CLI 存在/缺失/是假壳（如 python 的 Microsoft Store stub）、WSL 发行版 |
+| 2. 执行前拦截 | `tool_call` → 命令守卫 | `apt/brew/systemctl/sudo/python3/xdg-open` 等命令**在执行前**被拦下，返回值直接给出替代方案；`sudo`、`xdg-open` 则被自动改写后放行 |
+| 3. 廉价工具 | `win_env` + `read_many` + `read_pdf` + `read_docx` + `diff_files` | 一次调用回答"这机器有什么"；一次读多份文件；直接读 PDF/Word；直接给出 diff——不用 `cat`/转换/`diff` 管道 |
+
+## 装了什么
+
+```
+C:/dev/pi-ops/
+├── package.json          pi.extensions = ["./src/index.ts"]（jiti 直接跑 TS，无需构建）
+├── src/index.ts          扩展入口：注册工具、挂事件、激活内置工具
+├── src/probe.ts          一次性 PowerShell 探测 → HostFacts（约 1.1s，会话内缓存）
+├── src/prompt.ts         把 HostFacts 渲染成提示段（规则随探测结果动态裁剪）
+├── src/guard.ts          纯函数 inspectBash / inspectPowerShell（无 I/O，可单测）
+├── src/tools/win-env.ts  win_env 工具
+├── src/tools/read-many.ts read_many 工具
+├── src/tools/pdf.ts       read_pdf 工具（薄壳）
+├── src/tools/pdf-core.ts  pdftotext / pypdf 调用、页码解析与标注（无 SDK 依赖，可单测）
+├── src/tools/docx.ts      read_docx 工具（薄壳）
+├── src/tools/docx-core.ts 纯 JS 解 zip + WordprocessingML → 文本
+├── src/tools/diff.ts      diff_files 工具（薄壳）
+├── src/tools/diff-core.ts git diff 调用、HEAD 快照、hunk 统计
+├── src/tools/exec.ts      execFile 封装（argv 数组，永不过 shell）
+├── src/tools/text.ts      输出预算裁剪与乱码比例检测
+├── test/guard.test.mjs   26 条守卫回归测试：node test/guard.test.mjs
+├── test/tools.test.mjs   35 条工具测试：node test/tools.test.mjs
+└── test/make-fixtures.mjs 生成 docx/pdf 二进制测试样本（无外部依赖）
+```
+
+## 安装 / 卸载
+
+```bash
+pi install git:github.com/geantendormi76/pi-ops@v0.3.1   # 任意机器（推荐，锁版本）
+pi install git:github.com/geantendormi76/pi-ops          # 跟 main
+pi install C:/dev/pi-ops                                # 本机开发副本（已在 settings.json 里）
+pi list                                                  # 确认已加载
+pi remove git:github.com/geantendormi76/pi-ops@v0.3.1
+```
+
+包本身已经是可发布形态（v0.3.1、MIT、`files` 白名单、`publishConfig.access=public`，`npm pack` 19 文件 / 31 kB），
+只是**暂未发布到 npm**（`pi-ops` 这个名字在 registry 上还空着）：需要时先 `npm login`，再
+`npm publish --access public`，之后 `pi install npm:pi-ops` 即可。
+
+安装后自动激活 pi 已内置但默认关闭的 `powershell`、`grep`、`find`、`ls`（幂等，不会关闭任何工具）。
+
+## 开关
+
+| 环境变量 / 参数 | 效果 |
+| --- | --- |
+| `PI_OPS_GUARD=off` 或 `pi --no-win-guard` | 关闭命令守卫（提示段仍保留） |
+| `PI_OPS_NO_ACTIVATE=1` | 不自动激活 powershell/grep/find/ls |
+| `/winenv` 命令 | 重新探测并打印环境报告 |
+
+守卫只拦"在这台机器上必然失败"的命令，不拦内容里出现关键词的命令：`rg -n "apt-get" src/`
+和 `wsl -e bash -lc "apt-get update"` 都放行，而 `apt-get install` / `docker ps`（未安装）/ `cd /home/x`
+会被拦下并给出替代写法。
+
+## 文件工具（对应 dsh-ops 的 ops_read_* / ops_diff）
+
+都只依赖**本机已经装好的东西**，仓库里没有任何二进制，也不联网下载。
+
+| 工具 | 后端 | 不依赖 |
+| --- | --- | --- |
+| `read_pdf` | 优先 `pdftotext`（Xpdf 4.06，随 Git for Windows 自带）；它**不在 Windows PATH 上**，所以按 `Program Files\Git\mingw64\bin` → `usr\bin` → PATH 的顺序探测并缓存；都找不到才退回 `uv run --with pypdf` | 不需要自己装 poppler、不需要 Python 环境、不需要 OCR |
+| `read_docx` | 纯 Node：自己解析 zip 中央目录 + `inflateRawSync` 解压 `word/document.xml`，再把 WordprocessingML 转文本 | 不需要 Word/LibreOffice，不需要 `unzip` |
+| `read_table` | 纯 Node：BOM 判编码（UTF-8 / UTF-16LE / UTF-16BE）+ RFC 4180 解析（引号内换行、`""` 转义）+ 行分页 | 不需要 `iconv`、不需要 Excel，不会把 GBK 静默解成乱码 |
+| `diff_files` | `git diff --no-index`，失败退回 `diff -u`；只传 `a` 时用 `git show HEAD:<file>` 取基线 | 不需要手写 `git diff` 管道 |
+| `read_many` | 一次读多个文件，行号 + 共享字符预算，跳过二进制 | 不需要 `cat a; cat b; cat c` 串行往返 |
+
+```
+read_pdf   { path: "report.pdf", offset: 1, limit: 10 }          # 页码窗口，带“--- page N ---”标注与 nextOffset
+read_pdf   { path: "report.pdf", pages: "1-8", layout: true }   # 也可以用显式页列表
+read_docx  { path: "spec.docx", offset: 1, limit: 50 }           # 按段落块分页，表头给 nextOffset
+read_docx  { path: "spec.docx", include_headers: true }          # 附加页眉/页脚
+read_table { path: "data.csv", limit: 100 }                      # 自动判分隔符/编码，表头即列名
+read_table { path: "data.tsv", offset: 201, limit: 100 }         # 续读下一页
+read_many  { paths: ["src/a.ts", "src/b.ts"], start_line: 1, end_line: 80 }
+diff_files { a: "src/guard.ts" }                                 # 工作区 vs HEAD，先给 hunk/± 统计再给 diff
+diff_files { a: "a.ts", b: "b.ts", context: 5 }
+diff_files { a: "src/x.ts", content: "<新内容>" }                 # 写入前预览：给 sha/行数变化 + 真实 diff
+```
+
+共同约定：输出有字符预算（默认 pdf/table 40k、diff 20k），超了会保留头尾并提示如何收窄；
+失败信息本身是可执行的下一步（文件缺失 / 不是 docx / HEAD 里没有该文件 / 扫描件无文本层）。
+
+测试样本是仓库内生成的：`node test/make-fixtures.mjs` 用 Node 现场拼出 deflate 压缩的 docx
+与最小 PDF，再由 `test/tools.test.mjs` 断言真实提取结果（含中文、表格、`<w:delText>` 修订删除）。
+
+## 与 t-auto/dsh-ops 的逐项对齐（已用测试验证）
+
+dsh-ops 的工具契约来自 `src/capabilities/documents.ts` 与 `src/capabilities/file.ts`（`offset`/`limit` 分页、
+`nextOffset` 续读、header 处理、`read_table` 的编码约束、`diff` 的“写入前预览 + 双 sha”语义）。逐项对照：
+
+| dsh-ops 契约 | pi-ops 现状 | 验证 |
+| --- | --- | --- |
+| `read_pdf` 的 `offset`(默认 1)/`limit`(默认 10，≤32 页) | 同名同默认值，另加 `pages: "1,4-6"` 显式列表 | `read_pdf labels the page window` |
+| 返回 `nextOffset` 以便续读 | 表头给 `nextOffset`，`details.nextOffset` 也返回 | `read_pdf … nextOffset` |
+| 页标注 / 文本层语义、无 OCR | `--- page N ---`；扫描件明确说“无文本层”，不编造 | `no extractable text` 分支 |
+| `read_docx` 的段落 `offset`/`limit`(默认 1/200，≤1000) | 同名同默认值，按“段落块”分页 | `read_docx … nextOffset` |
+| `read_docx` 的 `include_headers`（默认排除页眉页脚） | 默认排除，`include_headers: true` 附加 | 实现+测试 |
+| `read_docx` 拒绝二进制 `.doc` 并给下一步 | 明确提示 `soffice --convert-to docx` 或 Word COM | `legacy .doc is unsupported` |
+| `read_table`（csv/tsv、编码、header、行分页） | 已实现：BOM 判 UTF-8/UTF-16，RFC 4180，header，`offset`/`limit`(默认 1/200，≤1000) | `read_table … end to end` |
+| `read_table` 的“解码失败要暴露” | 非 UTF-8 字节给出替换率警告并指向 `Get-Content -Encoding Default` | `warns when the bytes are not UTF-8` |
+| `diff` 的“文件 vs 拟写入内容 + old/new sha + 行数 + 0 基分页” | `diff_files { a, content }`：双 sha、行数变化、真实 unified diff（分页由 `max_chars` + `nextOffset` 提示代替） | `previews proposed content with sha/line identity` |
+| 内容相同要明确说“无差异”而不是空输出 | `no differences (sha …)` | `identical content as no differences` |
+| 参数错误返回结构化错误而非抛异常 | 全部工具 `return` 文本 + `details.error`，不 throw | `rejects ambiguous b+content` |
+
+有意不照抄的部分（更适配 pi，并非缺失）：
+
+- **不打包运行时**：dsh-ops 自带 PortableGit/MSYS2/pwsh；pi-ops 探测本机已有的 bash/pwsh 并写进 prompt，无二进制、无下载。
+- **PDF 用 `pdftotext` 而不是自写解析器**：dsh-ops 只支持 classic xref + Type1 标准字体，pi-ops 走 Xpdf 4.06，覆盖面和容错都更好。
+- **`diff_files` 支持双文件 / 工作区 vs HEAD**：dsh-ops 的 `diff` 只能对比“拟写入内容”，只保留单个 trimmed hunk；pi-ops 给真实 unified diff（`--unified=N`、忽略空白/CRLF），更适合审查。
+- **docx 表格不带 `[table/row/cell]` 坐标**：渲染成 `单元格 | 单元格` 更省 token；需要坐标时用 `include_headers` + 原文段落定位。
+- **`read_many` 是 pi-ops 新增**：dsh-ops 没有等价的批量读，它的 `read_files` 是单文件。
+
+回归范围：`npm test` 跑 guard（26 项）、工具核心（35 项）、真实工具对等（19 项，通过 `registerTool` 假宿主直调）、
+入口冒烟（6 个工具/1 命令/3 事件）。
+
+## 与 t-auto/dsh-ops 的关系
+
+读了这个项目（MIT）：核心价值是"自带私有 Node 运行时 + 私有 PortableGit/MSYS2 + 私有 pwsh，
+在 Windows 上不依赖用户环境"，并提供 ops_* 文件工具。把它的运行时搬进 pi 扩展性价比很低
+（几十 MB 二进制、生命周期和 pi 自身的 shell 发现机制打架），而它真正解决问题的部分是
+**"prompt 里写清 Windows 事实 + 拦住会失败的调用"**——这两点用 pi 原生扩展 API 几行就能做到，
+并且探测的是**这台机器**（本仓库没有打包任何二进制）。所以这里是"按它的思想重写"，不是移植。
+
+## 顺带修掉的默认模型问题
+`~/.pi/agent/settings.json` 原来没有 `defaultProvider`/`defaultModel`，默认模型只能从
+`models.json` 里那个 llama.cpp 手工条目兜底推出，属于不确定行为。现在固定：
+
+```json
+"defaultProvider": "deepseek",
+"defaultModel": "deepseek-v4-pro"
+```
+
+注意内置目录里 flash 的 id 是 `deepseek-flash`（不是 `deepseek-v4-flash`），pro 才是 `deepseek-v4-pro`；
+指定模型要带 provider：`pi --model deepseek/deepseek-flash`，否则会撞上 opencode/qwen 的同名模型。
+
+同时删掉了 `models.json` 里自定义的 `deepseek` provider 块（它把 `deepseek-flash` 的
+maxTokens 压到 8192）。删掉后走 pi 内置目录：pro/flash 都是 1M 上下文、384K 输出。
+实测 `pi -p` 会话中 `PI_MODEL=deepseek-v4-pro`。
+</file>
+
+</files>
