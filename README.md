@@ -1,6 +1,6 @@
 # pi-ops — 让 pi 在 Windows 上不再当 Linux 用
 
-仓库：https://github.com/geantendormi76/pi-ops ｜ 测试：`npm test`（guard 36 / tools 46 / parity 28 / smoke OK）
+仓库：https://github.com/geantendormi76/pi-ops ｜ 测试：`npm test`（guard 66 / tools 49 / parity 28 / smoke OK）
 
 pi 的 `bash` 工具在 Windows 上走的是 Git bash（MSYS2），而模型默认会输出 Linux 习惯的命令：
 `sudo apt-get install`、`systemctl restart`、`python3`、`/home/user/...`。每一条都会失败一次，
@@ -23,6 +23,7 @@ C:/dev/pi-ops/
 ├── src/probe.ts          一次性 PowerShell 探测 → HostFacts（约 1.1s，会话内缓存）
 ├── src/prompt.ts         把 HostFacts 渲染成提示段（规则随探测结果动态裁剪）
 ├── src/guard.ts          纯函数 inspectBash / inspectPowerShell（无 I/O，可单测）
+├── src/guard-ps-lexer.ts 纯函数 PowerShell 词法切分器（引号/here-string/注释/scriptblock，无 I/O）
 ├── src/tools/win-env.ts  win_env 工具
 ├── src/tools/read-many.ts read_many 工具
 ├── src/tools/pdf.ts       read_pdf 工具（薄壳）
@@ -36,12 +37,31 @@ C:/dev/pi-ops/
 ├── src/tools/exec.ts      execFile 封装（argv 数组，永不过 shell；支持 AbortSignal）
 ├── src/tools/text.ts      输出预算裁剪与乱码比例检测
 ├── test/_loader.mjs       测试加载助手：动态解析仓库根与 jiti/typebox，去除个人路径硬编码
-├── test/guard.test.mjs    36 条守卫回归测试：node test/guard.test.mjs
-├── test/tools.test.mjs    46 条工具测试：node test/tools.test.mjs
+├── test/guard.test.mjs    66 条守卫回归测试：node test/guard.test.mjs
+├── test/tools.test.mjs    49 条工具测试：node test/tools.test.mjs
 ├── test/parity.test.mjs   28 条真实工具对等测试（registerTool 假宿主直调）
 ├── test/smoke.test.mjs    入口冒烟 + ShellMode 裁剪 + 探测失败降级回归
 └── test/make-fixtures.mjs 生成 docx 二进制测试样本（无外部依赖）
 ```
+
+## v0.5.0 核心改进
+
+- **PowerShell 词法切分器**（`src/guard-ps-lexer.ts`）：新增零依赖纯函数 `lexPowerShell`，正确区分
+  单引号字面量、双引号串、`@'..'@`/`@".."@` here-string、`#`/`<# #>` 注释与 `{}`/`()`/`$()` 嵌套组，
+  替代 `inspectPowerShell` 里基于 POSIX 假设的简单切分；scriptblock 内嵌命令（如 `{ apt-get install jq }`）
+  也能被宿主规则命中。
+- **修复 `$VAR` 规则高误杀**：仅扫描未加引号与双引号文本；忽略 `$env:`/`$script:`/`$global:` 等命名空间、
+  41 个内置/自动变量（`$LASTEXITCODE`、`$PID`、`$IsWindows`、`$PWD`、`$HOME` 等）与当前命令中已赋值的变量
+  （`$MAX_RETRIES = 3; Write-Output $MAX_RETRIES` 放行；单引号 `'foo$BAR'` 放行；未赋值的 `echo $HOME_PATH`
+  仍拦并提示 `$env:HOME_PATH`）。
+- **Windows 原生高危不可逆命令护栏**（`checkDestructivePowerShell`）：灾难性路径删除
+  （盘符根/`$HOME`/`.`/`..`/`*`/`.git`；放行 `./dist`、`node_modules`、`C:\temp\build`）；
+  `Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`Remove-Partition`/`DiskPart`/`bcdedit /delete`/
+  `vssadmin delete shadows`；`git reset --hard`、`git clean -f*`、`git push --force|-f`
+  （放行 `--force-with-lease`、`git reset --soft`）。旁路：`PI_OPS_ALLOW_DESTRUCTIVE=1` 或
+  `GuardOptions.allowDestructive`。
+- **提示文案修复**：`bashKind === "unavailable"` 时不再无条件声称 "POSIX coreutils … work"，
+  改为准确说明 bash 不可用（dual 与 bash-only 分支均覆盖）。
 
 ## v0.4.0 核心改进
 
@@ -69,14 +89,14 @@ C:/dev/pi-ops/
 ## 安装 / 卸载
 
 ```bash
-pi install git:github.com/geantendormi76/pi-ops@v0.4.0   # 任意机器（推荐，锁版本）
+pi install git:github.com/geantendormi76/pi-ops@v0.5.0   # 任意机器（推荐，锁版本）
 pi install git:github.com/geantendormi76/pi-ops          # 跟 main
 pi install C:/dev/pi-ops                                # 本机开发副本（已在 settings.json 里）
 pi list                                                  # 确认已加载
-pi remove git:github.com/geantendormi76/pi-ops@v0.4.0
+pi remove git:github.com/geantendormi76/pi-ops@v0.5.0
 ```
 
-包本身已经是可发布形态（v0.4.0、MIT、`files` 白名单、`publishConfig.access=public`，`npm pack` 19 文件 / 39.5 kB），
+包本身已经是可发布形态（v0.5.0、MIT、`files` 白名单、`publishConfig.access=public`，`npm pack` 20 文件），
 只是**暂未发布到 npm**（`pi-ops` 这个名字在 registry 上还空着）：需要时先 `npm login`，再
 `npm publish --access public`，之后 `pi install npm:pi-ops` 即可。
 
@@ -154,7 +174,7 @@ dsh-ops 的工具契约来自 `src/capabilities/documents.ts` 与 `src/capabilit
 - **docx 表格不带 `[table/row/cell]` 坐标**：渲染成 `单元格 | 单元格` 更省 token；需要坐标时用 `include_headers` + 原文段落定位。
 - **`read_many` 是 pi-ops 新增**：dsh-ops 没有等价的批量读，它的 `read_files` 是单文件。
 
-回归范围：`npm test` 跑 guard（36 项，含 PowerShell 宿主规则对等）、工具核心（46 项）、
+回归范围：`npm test` 跑 guard（66 项，含 PowerShell 词法切分、`$VAR` 误杀回归与高危命令护栏）、工具核心（49 项）、
 真实工具对等（28 项，通过 `registerTool` 假宿主直调）、入口冒烟（6 个工具/1 命令/3 事件，
 含 ShellMode 动态裁剪与探测失败降级回归）。测试路径全部由 `test/_loader.mjs` 动态解析，无个人硬编码。
 
