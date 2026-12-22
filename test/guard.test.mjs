@@ -53,17 +53,36 @@ const cases = [
 	["powershell env var blocked", "ps", "echo $HOME_PATH", "block", "$env:"],
 	["powershell native allowed", "ps", "Get-ChildItem -Force", "allow", ""],
 	["powershell env allowed", "ps", "$env:PATH", "allow", ""],
+	// PowerShell parity for the bash host-fact rules.
+	["ps apt blocked", "ps", "apt-get install jq", "block", "winget"],
+	["ps sudo apt blocked", "ps", "sudo apt-get install jq", "block", "winget"],
+	["ps sudo stripped", "ps", "sudo Get-ChildItem", "rewrite", "Get-ChildItem"],
+	["ps systemctl blocked", "ps", "systemctl restart nginx", "block", "Get-Service"],
+	["ps python stub blocked", "ps", "python3 -m http.server 8000", "block", "uv run"],
+	["ps xdg-open rewritten", "ps", "xdg-open report.html", "rewrite", "Start-Process report.html"],
+	["ps posix home blocked", "ps", "Set-Location /home/test/proj", "block", homePosix],
+	["ps make blocked", "ps", "make build", "block", "toolchain"],
+	["ps docker blocked", "ps", "docker ps", "block", "Docker"],
 ];
 
 let failed = 0;
-for (const [label, shell, command, expectedKind, expectedSubstring] of cases) {
-	const decision = shell === "ps" ? inspectPowerShell(command, facts) : inspectBash(command, facts);
+for (const [label, shell, command, expectedKind, expectedSubstring, opts] of cases) {
+	const decision = shell === "ps" ? inspectPowerShell(command, facts, opts) : inspectBash(command, facts, opts);
 	const kindOk = decision.kind === expectedKind;
 	const sub = expectedKind === "block" ? decision.reason : expectedKind === "rewrite" ? decision.command : "";
 	const subOk = !expectedSubstring || String(sub).includes(expectedSubstring);
 	if (!kindOk || !subOk) {
 		failed++;
 		console.error(`FAIL ${label}: expected ${expectedKind}/${expectedSubstring}, got ${decision.kind} :: ${JSON.stringify(decision)}`);
+	}
+}
+
+// Bashless session: the Unix-tool block must not suggest the `bash` tool.
+{
+	const decision = inspectPowerShell("ls | grep foo", facts, { hasBash: false });
+	if (decision.kind !== "block" || !decision.reason.includes("Select-String") || decision.reason.includes("bash")) {
+		failed++;
+		console.error(`FAIL no-bash grep hint: ${JSON.stringify(decision)}`);
 	}
 }
 
@@ -79,5 +98,5 @@ if (word !== "git") {
 	console.error(`FAIL commandWord: ${word}`);
 }
 
-console.log(failed === 0 ? `PASS all ${cases.length + 2} guard checks` : `${failed} FAILED`);
+console.log(failed === 0 ? `PASS all ${cases.length + 3} guard checks` : `${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);

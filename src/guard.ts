@@ -2,6 +2,12 @@ import type { HostFacts } from "./probe.ts";
 
 export type GuardDecision = { kind: "allow" } | { kind: "rewrite"; command: string; note: string } | { kind: "block"; reason: string };
 
+/** Which shells the session actually has active; drives which substitutes the guard may suggest. */
+export interface GuardOptions {
+	hasBash?: boolean;
+	hasPowerShell?: boolean;
+}
+
 const ALLOW: GuardDecision = { kind: "allow" };
 
 const PKG_MANAGERS = new Set(["apt", "apt-get", "aptitude", "apt-cache", "dpkg", "yum", "dnf", "pacman", "zypper", "apk", "brew", "snap"]);
@@ -9,6 +15,7 @@ const SERVICE_TOOLS = new Set(["systemctl", "journalctl", "service", "update-rc.
 const PYTHON_TOOLS = new Set(["python", "python3", "pip", "pip3", "poetry", "pyenv", "virtualenv", "conda", "py"]);
 const OPENERS = new Set(["xdg-open", "gnome-open", "kde-open", "open", "gio"]);
 const PATH_CONSUMERS = new Set(["cd", "ls", "cat", "cp", "mv", "rm", "mkdir", "tar", "unzip", "git", "node", "npm", "npx", "code", "notepad", "uv", "rg"]);
+const PS_PATH_CONSUMERS = new Set(["set-location", "sl", "get-childitem", "gc", "copy-item", "ci", "move-item", "mi", "remove-item", "ri", "new-item", "ni"]);
 const WRAPPERS = new Set(["sudo", "command", "env", "nohup", "time", "exec", "builtin", "&"]);
 
 /** Split a shell command line into simple commands, respecting quotes. */
@@ -73,19 +80,19 @@ function isAbsent(facts: HostFacts, name: string): boolean {
 	return !facts.tools[name] && facts.missing.includes(name);
 }
 
-/** Inspect a bash command against this host's facts. Pure: no I/O, no side effects. */
-export function inspectBash(command: string, facts: HostFacts): GuardDecision {
-	if (!command.trim()) return ALLOW;
-	// `sudo` is meaningless here: drop it and let the rest of the rules judge the command.
-	const stripped = command.replace(/(^|[;&|\n]\s*)sudo(\s+-[A-Za-z-]+)*\s+/g, "$1");
-	let rewritten = stripped;
-	let note = stripped === command ? "" : "sudo 已移除：本机没有提权模型，bash 直接以当前用户身份运行。";
+/**
+ * Host-fact rules shared by inspectBash and inspectPowerShell: the same absent-tool,
+ * stub, POSIX-path and toolchain intercepts regardless of which shell runs them.
+ * Pure: no I/O, no side effects. `shell` only changes which substitute is suggested.
+ */
+function checkHostRules(command: string, facts: HostFacts, shell: "bash" | "ps", opts: GuardOptions): GuardDecision {
+	const hasPowerShell = opts.hasPowerShell !== false;
 
-	for (const segment of splitSegments(stripped)) {
+	for (const segment of splitSegments(command)) {
 		const { word, args } = commandWord(segment);
 		if (!word) continue;
 		const cmd = baseName(word).toLowerCase();
-
+		if (!cmd) continue;
 		if (cmd === "sudo") continue;
 
 		if (PKG_MANAGERS.has(cmd)) {
@@ -99,17 +106,15 @@ export function inspectBash(command: string, facts: HostFacts): GuardDecision {
 		}
 
 		if (SERVICE_TOOLS.has(cmd)) {
-			return {
-				kind: "block",
-				reason:
-					`No systemd on Windows (\`${cmd}\` is unavailable). Use the \`powershell\` tool instead: ` +
-					`\`Get-Service <name>\`, \`Start-Service <name>\`, \`Stop-Service <name>\`, \`Get-Service | Where-Object Status -eq Running\`, or \`sc.exe query\`.`,
-			};
+			const substitutes = hasPowerShell
+				? "Use the `powershell` tool instead: `Get-Service <name>`, `Start-Service <name>`, `Stop-Service <name>`, `Get-Service | Where-Object Status -eq Running`, or `sc.exe query`."
+				: "No systemd on Windows. Use `sc.exe query` or `sc.exe start <name>`.";
+			return { kind: "block", reason: `No systemd on Windows (\`${cmd}\` is unavailable). ${substitutes}` };
 		}
 
 		if (PYTHON_TOOLS.has(cmd)) {
 			const broken = facts.stubs.includes("python") || facts.stubs.includes("python3") || isAbsent(facts, "python");
-			if (broken && cmd !== "uv") {
+			if (broken) {
 				return {
 					kind: "block",
 					reason:
@@ -121,16 +126,13 @@ export function inspectBash(command: string, facts: HostFacts): GuardDecision {
 
 		if (OPENERS.has(cmd) && args.trim()) {
 			const target = args.trim();
-			rewritten = rewritten.replace(segment, `cmd //c start "" ${target}`);
-			note = `${cmd} 已改写为 cmd //c start ""（Windows 没有 xdg-open/open）。`;
-			continue;
+			const replacement = shell === "bash" ? `cmd //c start "" ${target}` : `Start-Process ${target}`;
+			return { kind: "rewrite", command: command.replace(segment, replacement), note: `${cmd} rewritten to ${replacement} (Windows has no ${cmd}).` };
 		}
 
 		if (cmd === "touch" || cmd === "whereis") {
-			return {
-				kind: "block",
-				reason: `\`${cmd}\` is not available. Use \`New-Item -ItemType File <path>\` in the powershell tool, or \`printf '' > <path>\` in bash.`,
-			};
+			const substitute = shell === "bash" ? "`printf '' > <path>`" : "`New-Item -ItemType File <path>`";
+			return { kind: "block", reason: `\`${cmd}\` is not available. Use ${substitute}.` };
 		}
 
 		if ((cmd === "make" || cmd === "gcc" || cmd === "g++" || cmd === "cmake") && isAbsent(facts, "make")) {
@@ -147,27 +149,49 @@ export function inspectBash(command: string, facts: HostFacts): GuardDecision {
 			};
 		}
 
-		if (PATH_CONSUMERS.has(cmd)) {
+		const pathConsumers = shell === "ps" ? new Set([...PATH_CONSUMERS, ...PS_PATH_CONSUMERS]) : PATH_CONSUMERS;
+		if (pathConsumers.has(cmd)) {
 			const posixPath = args.match(/(^|\s)(\/home\/[A-Za-z0-9_.-]+|\/root|\/usr\/local\/[a-z]*)\b/);
 			if (posixPath) {
 				return {
 					kind: "block",
 					reason:
-						`\`${posixPath[2]}\` does not exist on Windows. The user's home is \`${facts.home}\` (bash: \`$HOME\`), ` +
+						`\`${posixPath[2]}\` does not exist on Windows. The user's home is \`${facts.home}\` (${shell === "bash" ? "bash: `$HOME`" : "PowerShell: `$env:USERPROFILE`"}), ` +
 						`project root is \`${facts.cwdHint}\`, temp is \`$TEMP\`. Use those paths and retry once.`,
 				};
 			}
 		}
 	}
 
-	if (rewritten !== command) return { kind: "rewrite", command: rewritten, note };
+	return ALLOW;
+}
+
+/** Inspect a bash command against this host's facts. Pure: no I/O, no side effects. */
+export function inspectBash(command: string, facts: HostFacts, opts: GuardOptions = {}): GuardDecision {
+	if (!command.trim()) return ALLOW;
+	// `sudo` is meaningless here: drop it and let the rest of the rules judge the command.
+	const stripped = command.replace(/(^|[;&|\n]\s*)sudo(\s+-[A-Za-z-]+)*\s+/g, "$1");
+	const sudoNote = stripped === command ? "" : "sudo removed: this host has no elevation model; bash runs as the current user.";
+
+	const decision = checkHostRules(stripped, facts, "bash", opts);
+	if (decision.kind !== "allow") {
+		if (decision.kind === "rewrite" && sudoNote) decision.note = `${sudoNote} ${decision.note}`;
+		return decision;
+	}
+	if (sudoNote) return { kind: "rewrite", command: stripped, note: sudoNote };
 	return ALLOW;
 }
 
 /** Inspect a PowerShell command: catch bash habits that PowerShell rejects. */
-export function inspectPowerShell(command: string, _facts: HostFacts): GuardDecision {
+export function inspectPowerShell(command: string, facts: HostFacts, opts: GuardOptions = {}): GuardDecision {
 	if (!command.trim()) return ALLOW;
-	for (const segment of splitSegments(command)) {
+	const hasBash = opts.hasBash !== false;
+
+	// `sudo` is meaningless here too: strip it, note it, then judge what remains.
+	const stripped = command.replace(/(^|[;&|\n]\s*)sudo(\s+-[A-Za-z-]+)*\s+/g, "$1");
+	const sudoNote = stripped === command ? "" : "sudo removed: this host has no elevation model; the command runs as the current user.";
+
+	for (const segment of splitSegments(stripped)) {
 		const { word, args } = commandWord(segment);
 		const cmd = baseName(word).toLowerCase();
 		if (!cmd) continue;
@@ -198,12 +222,12 @@ export function inspectPowerShell(command: string, _facts: HostFacts): GuardDeci
 		}
 
 		if (cmd === "grep" || cmd === "sed" || cmd === "awk" || cmd === "cut" || cmd === "tr" || cmd === "head" || cmd === "tail" || cmd === "wc" || cmd === "xargs") {
-			return {
-				kind: "block",
-				reason:
-					`\`${cmd}\` is a Unix tool, not a cmdlet. Either run it with the \`bash\` tool, or use PowerShell natives: ` +
-					`Select-String (grep), Get-Content -TotalCount N / -Tail N (head/tail), -replace (sed), Measure-Object -Line -Word -Character (wc).`,
-			};
+			const reason = hasBash
+				? `\`${cmd}\` is a Unix tool, not a cmdlet. Either run it with the \`bash\` tool, or use PowerShell natives: ` +
+					`Select-String (grep), Get-Content -TotalCount N / -Tail N (head/tail), -replace (sed), Measure-Object -Line -Word -Character (wc).`
+				: `\`${cmd}\` is a Unix tool, not a cmdlet. Use PowerShell natives instead: ` +
+					`Select-String (grep), Get-Content -TotalCount N / -Tail N (head/tail), -replace (sed), Measure-Object -Line -Word -Character (wc).`;
+			return { kind: "block", reason };
 		}
 
 		if (cmd === "uname" || cmd === "chmod" || cmd === "chown") {
@@ -225,6 +249,13 @@ export function inspectPowerShell(command: string, _facts: HostFacts): GuardDeci
 			};
 		}
 	}
+
+	const hostDecision = checkHostRules(stripped, facts, "ps", opts);
+	if (hostDecision.kind !== "allow") {
+		if (hostDecision.kind === "rewrite" && sudoNote) hostDecision.note = `${sudoNote} ${hostDecision.note}`;
+		return hostDecision;
+	}
+	if (sudoNote) return { kind: "rewrite", command: stripped, note: sudoNote };
 	return ALLOW;
 }
 

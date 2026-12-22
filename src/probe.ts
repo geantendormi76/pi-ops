@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 
+/** Which shells the current session actually has active. */
+export type ShellMode = "pwsh-only" | "bash-only" | "dual" | "none";
+
 /** Facts about this Windows host that the model cannot guess. */
 export interface HostFacts {
 	osVersion: string;
@@ -156,8 +159,12 @@ export async function probeHost(cwd: string): Promise<HostFacts> {
 	return facts;
 }
 
-/** Compact human-readable report used by the `win_env` tool and the prompt section. */
-export function formatFacts(facts: HostFacts): string {
+/**
+ * Compact human-readable report used by the `win_env` tool and the prompt section.
+ * `shellMode` trims the shell-specific lines to what the session actually has; the
+ * default "dual" keeps the full report so `/winenv` never loses information.
+ */
+export function formatFacts(facts: HostFacts, shellMode: ShellMode = "dual"): string {
 	const have = Object.entries(facts.tools)
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([name, version]) => {
@@ -169,8 +176,8 @@ export function formatFacts(facts: HostFacts): string {
 		});
 	const lines = [
 		`OS: Windows ${facts.osVersion} (${facts.arch}), UI locale ${facts.uiLocale || "?"}, ANSI/OEM code page ${facts.ansiCodePage || "?"}${facts.ansiCodePage === "936" ? " = GBK, so native .exe output with Chinese text decodes as mojibake in bash" : ""}`,
-		`bash tool: ${facts.bashKind} ${facts.bashVersion} — POSIX coreutils present; \`C:/dev/x\` and \`/c/dev/x\` both resolve`,
-		`powershell tool: pwsh ${facts.pwshVersion || "MISSING"}${facts.pwshPath ? ` (${facts.pwshPath})` : ""}`,
+		shellMode === "pwsh-only" ? "" : `bash tool: ${facts.bashKind} ${facts.bashVersion} — POSIX coreutils present; \`C:/dev/x\` and \`/c/dev/x\` both resolve`,
+		shellMode === "bash-only" ? "" : `powershell tool: pwsh ${facts.pwshVersion || "MISSING"}${facts.pwshPath ? ` (${facts.pwshPath})` : ""}`,
 		`Available CLIs: ${have.join(", ") || "none detected"}`,
 		facts.stubs.length ? `Broken stubs (present, exit non-zero): ${facts.stubs.join(", ")}` : "",
 		facts.missing.length ? `Absent: ${facts.missing.join(", ")}` : "",

@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { describeDecision, inspectBash, inspectPowerShell } from "./guard.ts";
-import { formatFacts, probeHost, type HostFacts } from "./probe.ts";
+import { describeDecision, inspectBash, inspectPowerShell, type GuardOptions } from "./guard.ts";
+import { formatFacts, probeHost, type HostFacts, type ShellMode } from "./probe.ts";
 import { buildWindowsPromptSection } from "./prompt.ts";
 import { registerDiffFiles } from "./tools/diff.ts";
 import { registerReadDocx } from "./tools/docx.ts";
@@ -11,6 +11,16 @@ import { registerWinEnv } from "./tools/win-env.ts";
 
 /** Tools that already exist in pi but are not activated by default; Windows work needs them. */
 const ACTIVATE = ["powershell", "grep", "find", "ls"];
+
+/** Derive the session's shell availability from the active tool list. */
+export function detectShellMode(activeTools: string[]): ShellMode {
+	const hasBash = activeTools.includes("bash");
+	const hasPowerShell = activeTools.includes("powershell");
+	if (hasBash && hasPowerShell) return "dual";
+	if (hasPowerShell) return "pwsh-only";
+	if (hasBash) return "bash-only";
+	return "none";
+}
 
 export default function piOps(pi: ExtensionAPI) {
 	pi.registerFlag("no-win-guard", {
@@ -78,7 +88,8 @@ export default function piOps(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event) => {
 		try {
 			const facts = await getFacts();
-			event.systemPromptOptions.sections.windows_environment = buildWindowsPromptSection(facts);
+			const shellMode = detectShellMode(pi.getActiveTools());
+			event.systemPromptOptions.sections.windows_environment = buildWindowsPromptSection(facts, shellMode);
 		} catch {
 			// Prompt enrichment is best effort.
 		}
@@ -98,7 +109,10 @@ export default function piOps(pi: ExtensionAPI) {
 		const command = String((event.input as { command?: unknown }).command ?? "");
 		if (!command.trim()) return;
 
-		const decision = event.toolName === "bash" ? inspectBash(command, facts) : inspectPowerShell(command, facts);
+		// Trim the guard's substitutes to the shells this session actually has.
+		const active = pi.getActiveTools();
+		const opts: GuardOptions = { hasBash: active.includes("bash"), hasPowerShell: active.includes("powershell") };
+		const decision = event.toolName === "bash" ? inspectBash(command, facts, opts) : inspectPowerShell(command, facts, opts);
 		if (decision.kind === "allow") return;
 
 		const summary = describeDecision(decision);
