@@ -39,11 +39,12 @@ export default function piOps(pi: ExtensionAPI) {
 					missing: [],
 					stubs: [],
 					drives: [],
+					wslDistros: [],
 					home: process.env.USERPROFILE?.replace(/\\/g, "/") ?? "",
 					cwdHint: cachedCwd,
 					probedAt: new Date().toISOString(),
 					probeError: String(error instanceof Error ? error.message : error),
-				} as HostFacts;
+				};
 			});
 		}
 		return factsPromise;

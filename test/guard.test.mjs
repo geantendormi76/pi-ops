@@ -1,8 +1,13 @@
 // Guard regression tests. Run: node test/guard.test.mjs
-import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+import os from "node:os";
+import { createPiJiti, REPO_ROOT, repoPath } from "./_loader.mjs";
 
-const jiti = createJiti(import.meta.url);
-const { inspectBash, inspectPowerShell, splitSegments, commandWord } = await jiti.import("C:/dev/pi-ops/src/guard.ts");
+const jiti = await createPiJiti(import.meta.url);
+const { inspectBash, inspectPowerShell, splitSegments, commandWord } = await jiti.import(repoPath("src", "guard.ts"));
+
+// Host facts are machine-specific; derive them instead of hardcoding.
+const homePosix = os.homedir().replace(/\\/g, "/");
+const repoPosix = REPO_ROOT.replace(/\\/g, "/");
 
 const facts = {
 	osVersion: "10.0.26200.0",
@@ -17,8 +22,8 @@ const facts = {
 	missing: ["python", "py", "make", "docker", "scoop", "choco", "pip", "python3"],
 	stubs: ["python", "python3"],
 	drives: ["C:", "D:"],
-	home: "C:/Users/52484",
-	cwdHint: "C:/dev/pi-ops",
+	home: homePosix,
+	cwdHint: repoPosix,
 	probedAt: new Date().toISOString(),
 };
 
@@ -32,10 +37,10 @@ const cases = [
 	["python after pipe blocked", "bash", "cat x | python -c 'print(1)'", "block", "uv run"],
 	["pip blocked", "bash", "pip install requests", "block", "uv pip install"],
 	["xdg-open rewritten", "bash", "xdg-open report.html", "rewrite", 'cmd //c start "" report.html'],
-	["posix home blocked", "bash", "cd /home/zhz/project && ls", "block", "C:/Users/52484"],
+	["posix home blocked", "bash", "cd /home/zhz/project && ls", "block", homePosix],
 	["make blocked", "bash", "make build", "block", "toolchain"],
 	["docker blocked", "bash", "docker compose up", "block", "Docker"],
-	["normal command allowed", "bash", "cd C:/dev/pi-ops && node --version", "allow", ""],
+	["normal command allowed", "bash", `cd ${repoPosix} && node --version`, "allow", ""],
 	["rg allowed", "bash", "rg -n 'apt-get' src/", "allow", ""],
 	["git allowed", "bash", "git status --short", "allow", ""],
 	["uv allowed", "bash", "uv run script.py", "allow", ""],

@@ -4,10 +4,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+import { createPiJiti, REPO_ROOT } from "./_loader.mjs";
 
-const jiti = createJiti(import.meta.url);
-const CWD = "C:/dev/pi-ops";
+const jiti = await createPiJiti(import.meta.url);
+const CWD = REPO_ROOT;
 const pdf = await jiti.import(`${CWD}/src/tools/pdf-core.ts`);
 const docx = await jiti.import(`${CWD}/src/tools/docx-core.ts`);
 const diff = await jiti.import(`${CWD}/src/tools/diff-core.ts`);

@@ -4,14 +4,12 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createJiti } from "file:///C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/jiti/lib/jiti.mjs";
+import { createPiJiti, FIXTURES_DIR, REPO_ROOT } from "./_loader.mjs";
 
-const jiti = createJiti(import.meta.url, {
-	// The host provides these at runtime; point jiti at the installed copies for tests.
-	alias: { typebox: "C:/Users/52484/.pi/agent/install/releases/1.4.0/node_modules/typebox/build/index.mjs" },
-});
-const CWD = "C:/dev/pi-ops";
-const FIXTURES = `${CWD}/test/fixtures`;
+// The host provides typebox at runtime; the loader resolves jiti/typebox safely.
+const jiti = await createPiJiti(import.meta.url);
+const CWD = REPO_ROOT;
+const FIXTURES = FIXTURES_DIR;
 
 // A stub is enough: every register* function only calls pi.registerTool.
 function loadTool(module, register) {
@@ -129,7 +127,8 @@ await check("diff_files rejects ambiguous b+content", async () => {
 
 // --- read_many line ranges (dsh-ops: start_line/end_line) ---------------
 await check("read_many honours start_line/end_line", async () => {
-	const result = await run(readMany, { paths: [`${CWD}/package.json`], start_line: 2, end_line: 3 });
+	// Relative paths resolve against ctx.cwd (the repo root); display stays forward-slash friendly.
+	const result = await run(readMany, { paths: ["package.json"], start_line: 2, end_line: 3 });
 	const lines = textOf(result).split("\n");
 	assert.equal(lines.length, 3, `expected header + 2 lines, got ${lines.length}`);
 	assert.match(lines[1], /"name"/);
@@ -138,7 +137,7 @@ await check("read_many honours start_line/end_line", async () => {
 });
 
 await check("read_many reads several files in one call", async () => {
-	const result = await run(readMany, { paths: [`${CWD}/package.json`, `${CWD}/README.md`, `${CWD}/src/index.ts`] });
+	const result = await run(readMany, { paths: ["package.json", "README.md", "src/index.ts"] });
 	assert.equal(result.details.read, 3);
 	assert.match(textOf(result), /### .*package\.json/);
 	assert.match(textOf(result), /### .*README\.md/);
