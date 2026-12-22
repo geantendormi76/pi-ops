@@ -34,7 +34,7 @@ export function registerDiffFiles(pi: ExtensionAPI): void {
 			ignore_eol: Type.Optional(Type.Boolean({ description: "Ignore CRLF/LF-only differences (default false)" })),
 			max_chars: Type.Optional(Type.Number({ description: "Output budget (default 20000)" })),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const cwd = ctx.cwd ?? process.cwd();
 			const resolve = (input: string) => (path.isAbsolute(input) ? input : path.resolve(cwd, input));
 			const after = resolve(params.a);
@@ -50,6 +50,7 @@ export function registerDiffFiles(pi: ExtensionAPI): void {
 			let before: string;
 			let afterPath: string;
 			let identity: string | undefined;
+			let setupFailure: string | undefined;
 			try {
 				if (previewing) {
 					// Diff the on-disk file against a temp copy of the proposed content: same shape as
@@ -57,30 +58,49 @@ export function registerDiffFiles(pi: ExtensionAPI): void {
 					before = after;
 					afterPath = await writeTemp("proposed", params.content!);
 					tempPaths.push(afterPath);
-					const current = await readFile(after, "utf8").catch(() => "");
-					identity = `sha ${shortHash(current)}→${shortHash(params.content!)} (${lineCount(current)}→${lineCount(params.content!)} lines)`;
+					try {
+						const current = await readFile(after, "utf8");
+						identity = `sha ${shortHash(current)}→${shortHash(params.content!)} (${lineCount(current)}→${lineCount(params.content!)} lines)`;
+					} catch {
+						// Previewing a brand-new file: diff against an empty baseline so the
+						// result is a clean all-+ diff instead of an error exit.
+						before = await writeTemp("empty", "");
+						tempPaths.push(before);
+						identity = `new file (${lineCount(params.content!)} lines, sha ${shortHash(params.content!)})`;
+					}
 				} else if (params.b) {
 					before = resolve(params.b);
 					afterPath = after;
 				} else {
-					const stashed = await stashHeadVersion(after);
+					const stashed = await stashHeadVersion(after, signal);
 					tempPaths.push(stashed.tempPath);
 					before = stashed.tempPath;
 					afterPath = after;
 				}
 			} catch (error) {
-				return { content: [{ type: "text" as const, text: `${params.a}: ${error instanceof Error ? error.message : String(error)}` }], details: { error: "no-head" } };
+				setupFailure = `${params.a}: ${error instanceof Error ? error.message : String(error)}`;
+			}
+
+			const cleanup = () => Promise.all(tempPaths.map((file) => unlink(file).catch(() => undefined)));
+			if (setupFailure) {
+				await cleanup();
+				return { content: [{ type: "text" as const, text: setupFailure }], details: { error: "no-head" } };
 			}
 
 			const flags = [
 				...(params.ignore_whitespace ? ["--ignore-all-space"] : []),
 				...(params.ignore_eol ? ["--ignore-cr-at-eol"] : []),
 			];
-			let run = await execFileText("git", ["diff", "--no-index", "--no-color", `--unified=${contextLines}`, ...flags, "--", before, afterPath], 60_000);
-			if (run.code > 1 && /not recognized|not found|No such file/i.test(run.stderr)) {
-				run = await execFileText("diff", [...(params.ignore_whitespace ? ["-w"] : []), `-U${contextLines}`, before, afterPath], 60_000);
+			let run: Awaited<ReturnType<typeof execFileText>>;
+			try {
+				run = await execFileText("git", ["diff", "--no-index", "--no-color", `--unified=${contextLines}`, ...flags, "--", before, afterPath], 60_000, signal);
+				if (run.code > 1 && /not recognized|not found|No such file/i.test(run.stderr)) {
+					run = await execFileText("diff", [...(params.ignore_whitespace ? ["-w"] : []), `-U${contextLines}`, before, afterPath], 60_000, signal);
 			}
-			await Promise.all(tempPaths.map((file) => unlink(file).catch(() => undefined)));
+			} finally {
+				// Temp copies must not leak on any exit path.
+				await cleanup();
+			}
 
 			const label = `${params.a} vs ${beforeLabel}`;
 			// git diff names the on-disk file first and the temp/baseline second; in preview mode that

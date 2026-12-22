@@ -3,14 +3,23 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clip } from "./text.ts";
-import { decodeText, pageTable, parseDelimited, renderTable } from "./table-core.ts";
+import { decodeText, pageTable, parseDelimited, renderTable, type Encoding } from "./table-core.ts";
+import type { HostFacts } from "../probe.ts";
 
 const DEFAULT_ROWS = 200;
 const MAX_ROWS_PER_CALL = 1000;
 const MAX_TABLE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 40_000;
+const VALID_ENCODINGS = new Set(["auto", "utf-8", "gb18030", "utf-16le", "utf-16be"]);
 
-export function registerReadTable(pi: ExtensionAPI): void {
+/** Locale-based GBK hint used only when no host facts are available. */
+function localeLooksZh(): boolean {
+	const locale = Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase();
+	const lang = (process.env.LANG ?? "").toLowerCase();
+	return locale.startsWith("zh") || lang.includes("zh");
+}
+
+export function registerReadTable(pi: ExtensionAPI, getFacts?: () => Promise<HostFacts>): void {
 	pi.registerTool({
 		name: "read_table",
 		label: "Read CSV/TSV",
@@ -28,11 +37,20 @@ export function registerReadTable(pi: ExtensionAPI): void {
 			offset: Type.Optional(Type.Number({ description: "First data row, 1-based, header excluded (default 1)" })),
 			limit: Type.Optional(Type.Number({ description: `Rows to return, 1-${MAX_ROWS_PER_CALL} (default ${DEFAULT_ROWS})` })),
 			max_chars: Type.Optional(Type.Number({ description: `Output budget (default ${DEFAULT_MAX_CHARS})` })),
+			encoding: Type.Optional(Type.String({ description: 'Explicit decoding: "auto" (default), "utf-8", "gb18030", "utf-16le", "utf-16be"' })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const cwd = ctx.cwd ?? process.cwd();
 			const resolved = path.isAbsolute(params.path) ? params.path : path.resolve(cwd, params.path);
 			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? DEFAULT_MAX_CHARS));
+
+			const requestedEncoding = params.encoding;
+			if (requestedEncoding !== undefined && !VALID_ENCODINGS.has(requestedEncoding)) {
+				return {
+					content: [{ type: "text" as const, text: `${params.path}: unsupported encoding "${requestedEncoding}" — use auto, utf-8, gb18030, utf-16le or utf-16be.` }],
+					details: { error: "bad-encoding" },
+				};
+			}
 
 			let buffer: Buffer;
 			try {
@@ -52,7 +70,23 @@ export function registerReadTable(pi: ExtensionAPI): void {
 				return { content: [{ type: "text" as const, text: `${params.path}: ${code === "ENOENT" ? "NOT FOUND" : `read failed (${code})`}` }], details: { error: code } };
 			}
 
-			const decoded = decodeText(buffer);
+			// GBK fallback is evidence-based: the probed code page decides when available,
+			// otherwise fall back to the machine's locale.
+			let allowGbkFallback = false;
+			if (getFacts) {
+				try {
+					allowGbkFallback = (await getFacts()).ansiCodePage === "936";
+				} catch {
+					allowGbkFallback = localeLooksZh();
+				}
+			} else {
+				allowGbkFallback = localeLooksZh();
+			}
+
+			const decoded =
+				requestedEncoding && requestedEncoding !== "auto"
+					? decodeText(buffer, { encoding: requestedEncoding as Encoding })
+					: decodeText(buffer, { allowGbkFallback });
 			const format = (params.format ?? "").toLowerCase();
 			const delimiter = format === "tsv" || (!format && /\.tsv$/i.test(resolved)) ? "\t" : format && format !== "csv" ? params.format! : ",";
 			const records = parseDelimited(decoded.text, delimiter);
@@ -66,7 +100,7 @@ export function registerReadTable(pi: ExtensionAPI): void {
 			const rangeLabel = page.rows.length ? `rows ${page.rows[0].row}–${page.rows[page.rows.length - 1].row}` : "no rows";
 			const header = [
 				`${params.path} — table, ${rangeLabel} of ${page.total} data rows${page.nextOffset ? `, nextOffset ${page.nextOffset}` : ""}`,
-				`encoding ${decoded.encoding}${decoded.hadBom ? " (BOM)" : ""}, delimiter ${JSON.stringify(delimiter)}, ${page.columns ? `${page.columns.length} columns` : "no header"}`,
+				`encoding ${decoded.encoding}${decoded.autoDetected ? " (auto-detected)" : decoded.hadBom ? " (BOM)" : ""}, delimiter ${JSON.stringify(delimiter)}, ${page.columns ? `${page.columns.length} columns` : "no header"}`,
 			].join(" | ");
 
 			const warnings: string[] = [];

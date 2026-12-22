@@ -66,7 +66,7 @@ export default function piOps(pi: ExtensionAPI) {
 	registerReadMany(pi);
 	registerReadPdf(pi);
 	registerReadDocx(pi);
-	registerReadTable(pi);
+	registerReadTable(pi, getFacts);
 	registerDiffFiles(pi);
 
 	pi.on("session_start", async (_event, ctx) => {

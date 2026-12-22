@@ -125,6 +125,16 @@ await check("diff_files rejects ambiguous b+content", async () => {
 	assert.equal(result.details.error, "ambiguous-input");
 });
 
+await check("diff_files previews a brand-new file as all additions", async () => {
+	const result = await run(diffFiles, { a: "pi-ops-brand-new-file.txt", content: "line one\nline two\n" });
+	const text = textOf(result);
+	assert.match(text, /new file/);
+	assert.match(text, /\+line one/);
+	assert.match(text, /\+line two/);
+	assert.equal(result.details.removed, 0);
+	assert.ok(result.details.added >= 2);
+});
+
 // --- read_many line ranges (dsh-ops: start_line/end_line) ---------------
 await check("read_many honours start_line/end_line", async () => {
 	// Relative paths resolve against ctx.cwd (the repo root); display stays forward-slash friendly.
@@ -134,6 +144,20 @@ await check("read_many honours start_line/end_line", async () => {
 	assert.match(lines[1], /"name"/);
 	assert.match(lines[2], /"version"/);
 	assert.match(lines[0], /lines 2-3 of \d+/);
+	// Contents must be line-numbered as promised by the tool description.
+	assert.match(lines[1], /^\s*2:\s/);
+	assert.match(lines[2], /^\s*3:\s/);
+});
+
+await check("read_many caps large files at max_bytes", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-cap-"));
+	const file = path.join(dir, "big.txt");
+	writeFileSync(file, Array.from({ length: 300 }, (_, i) => `line ${i} ${"x".repeat(20)}`).join("\n"));
+	const result = await run(readMany, { paths: [file], max_bytes: 2000 });
+	const text = textOf(result);
+	assert.match(text, /capped at 2000 bytes/);
+	assert.match(text, /of \d+\+/);
+	assert.match(text, /^1: line 0 /m);
 });
 
 await check("read_many reads several files in one call", async () => {
@@ -145,7 +169,12 @@ await check("read_many reads several files in one call", async () => {
 });
 
 const tableCore = await jiti.import(`${CWD}/src/tools/table-core.ts`);
-const readTable = loadTool("table", (await jiti.import(`${CWD}/src/tools/table.ts`)).registerReadTable);
+// Register read_table with host facts (code page 936) so GBK auto-detection is
+// deterministic on any machine, independent of the test runner's locale.
+const tableModule = await jiti.import(`${CWD}/src/tools/table.ts`);
+const tableTools = {};
+tableModule.registerReadTable({ registerTool: (tool) => (tableTools[tool.name] = tool) }, async () => ({ ansiCodePage: "936" }));
+const readTable = tableTools.read_table;
 
 // --- read_table (dsh-ops: csv/tsv with encoding + header + paging) -------
 await check("decodeText honours a UTF-16LE BOM", async () => {
@@ -195,13 +224,51 @@ await check("read_table reads a UTF-16LE CSV end to end", async () => {
 	assert.equal(next.details.nextOffset, undefined);
 });
 
-await check("read_table warns when the bytes are not UTF-8", async () => {
+await check("read_table auto-detects GBK on a 936 host", async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-gbk-"));
 	const file = path.join(dir, "gbk.csv");
 	// 0xC4 0xE3 0xBA 0xC3 is "你好" in GBK/936 and invalid UTF-8.
 	writeFileSync(file, Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x32, 0x0a]));
 	const result = await run(readTable, { path: file });
+	const text = textOf(result);
+	assert.match(text, /encoding gb18030 \(auto-detected\)/);
+	assert.match(text, /你好/);
+	assert.match(text, /中文/);
+});
+
+await check("read_table warns when the bytes are not UTF-8", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-bad-"));
+	const file = path.join(dir, "bad.csv");
+	// 0xC4 followed by 0x2C is invalid in both UTF-8 and GB18030.
+	writeFileSync(file, Buffer.from([0xc4, 0x2c, 0x31, 0x0a]));
+	const result = await run(readTable, { path: file });
 	assert.match(textOf(result), /probably ANSI\/GBK/);
+});
+
+await check("read_table disables GBK fallback on a non-936 host", async () => {
+	const tools = {};
+	tableModule.registerReadTable({ registerTool: (tool) => (tools[tool.name] = tool) }, async () => ({ ansiCodePage: "65001" }));
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-gbk936-"));
+	const file = path.join(dir, "gbk.csv");
+	writeFileSync(file, Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x32, 0x0a]));
+	const result = await run(tools.read_table, { path: file });
+	assert.match(textOf(result), /probably ANSI\/GBK/);
+});
+
+await check("read_table honours an explicit encoding", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-gbk2-"));
+	const file = path.join(dir, "gbk.csv");
+	writeFileSync(file, Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x32, 0x0a]));
+	const result = await run(readTable, { path: file, encoding: "gb18030" });
+	const text = textOf(result);
+	assert.match(text, /encoding gb18030, delimiter/);
+	assert.match(text, /你好/);
+	assert.ok(!text.includes("auto-detected"), "explicit encoding must not claim auto-detection");
+});
+
+await check("read_table rejects an unsupported encoding", async () => {
+	const result = await run(readTable, { path: DOCX, encoding: "latin1" });
+	assert.equal(result.details.error, "bad-encoding");
 });
 
 await check("read_table treats TSV paths as tab-delimited", async () => {

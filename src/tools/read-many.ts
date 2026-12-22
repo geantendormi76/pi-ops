@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -12,6 +12,29 @@ function looksBinary(buffer: Buffer): boolean {
 	const probe = buffer.subarray(0, 8000);
 	for (const byte of probe) if (byte === 0) return true;
 	return false;
+}
+
+/**
+ * Read at most `maxBytes` bytes without loading the whole file into memory.
+ * One extra byte is read past the limit so `capped` can tell whether the file
+ * continues beyond the window.
+ */
+export async function readBoundedFile(filePath: string, maxBytes: number): Promise<{ buffer: Buffer; capped: boolean }> {
+	const handle = await open(filePath, "r");
+	try {
+		const want = maxBytes + 1;
+		const buffer = Buffer.alloc(want);
+		let read = 0;
+		while (read < want) {
+			const { bytesRead } = await handle.read(buffer, read, want - read, read);
+			if (bytesRead === 0) break;
+			read += bytesRead;
+		}
+		const capped = read > maxBytes;
+		return { buffer: capped ? buffer.subarray(0, maxBytes) : buffer.subarray(0, read), capped };
+	} finally {
+		await handle.close();
+	}
 }
 
 /**
@@ -38,7 +61,7 @@ export function registerReadMany(pi: ExtensionAPI): void {
 			max_bytes: Type.Optional(Type.Number({ description: `Max bytes per file (default ${DEFAULT_FILE_BYTES})` })),
 			total_chars: Type.Optional(Type.Number({ description: `Total output budget in characters (default ${DEFAULT_TOTAL_CHARS})` })),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const cwd = ctx.cwd ?? process.cwd();
 			const requested = (params.paths ?? []).slice(0, MAX_PATHS);
 			const offset = Math.max(1, Math.floor(params.start_line ?? params.offset ?? 1));
@@ -53,6 +76,7 @@ export function registerReadMany(pi: ExtensionAPI): void {
 			const skipped: string[] = [];
 
 			for (const [index, raw] of requested.entries()) {
+				if (signal?.aborted) break;
 				const display = raw;
 				const resolved = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 				let header: string;
@@ -61,28 +85,23 @@ export function registerReadMany(pi: ExtensionAPI): void {
 					const info = await stat(resolved);
 					if (info.isDirectory()) {
 						header = `### ${display} :: directory (use the ls or find tool)`;
-					} else if (info.size > maxBytes) {
-						const full = await readFile(resolved);
-						if (looksBinary(full)) {
+					} else {
+						const { buffer, capped } = await readBoundedFile(resolved, maxBytes);
+						if (looksBinary(buffer)) {
 							header = `### ${display} :: binary, skipped (${info.size} bytes)`;
 						} else {
-							const lines = full.toString("utf8").split(/\r?\n/);
-							const from = offset;
-							const to = Math.min(lines.length, from + perFileLimit - 1);
-							header = `### ${display} :: lines ${from}-${to} of ${lines.length} (file is ${info.size} bytes, capped)`;
-							body = lines.slice(from - 1, to).join("\n");
-						}
-					} else {
-						const buffer = await readFile(resolved);
-						if (looksBinary(buffer)) {
-							header = `### ${display} :: binary, skipped (${buffer.length} bytes)`;
-						} else {
-							const lines = buffer.toString("utf8").split(/\r?\n/);
+							let text = buffer.toString("utf8");
+							// A capped read can end mid-line; drop the incomplete trailing line.
+							if (capped) text = text.slice(0, text.lastIndexOf("\n") + 1);
+							let lines = text.split(/\r?\n/);
+							if (lines.length === 1 && lines[0] === "") lines = [];
 							const from = offset;
 							const to = Math.min(lines.length, from + perFileLimit - 1);
 							const truncated = from > 1 || to < lines.length;
-							header = `### ${display} :: lines ${from}-${to} of ${lines.length}${truncated ? " (truncated)" : ""}`;
-							body = lines.slice(from - 1, to).join("\n");
+							header = capped
+								? `### ${display} :: lines ${from}-${Math.max(to, from - 1)} of ${lines.length}+ (capped at ${maxBytes} bytes)`
+								: `### ${display} :: lines ${from}-${to} of ${lines.length}${truncated ? " (truncated)" : ""}`;
+							body = lines.slice(from - 1, to).map((line, lineIndex) => `${from + lineIndex}: ${line}`).join("\n");
 						}
 					}
 				} catch (error) {
@@ -101,7 +120,9 @@ export function registerReadMany(pi: ExtensionAPI): void {
 				used += block.length + 1;
 			}
 
-			const footer = skipped.length ? `\n\n[budget exhausted: ${skipped.length} file(s) not read — ${skipped.join(", ")}]` : "";
+			let footer = "";
+			if (skipped.length) footer = `\n\n[budget exhausted: ${skipped.length} file(s) not read — ${skipped.join(", ")}]`;
+			if (signal?.aborted) footer += `\n\n[aborted: ${requested.length - chunks.length} file(s) not read]`;
 			return {
 				content: [{ type: "text" as const, text: `${chunks.join("\n\n")}${footer}` }],
 				details: { files: requested.length, read: chunks.length, chars: used },

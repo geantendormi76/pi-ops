@@ -5,6 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createPiJiti, REPO_ROOT } from "./_loader.mjs";
+import { makeZip } from "./make-fixtures.mjs";
 
 const jiti = await createPiJiti(import.meta.url);
 const CWD = REPO_ROOT;
@@ -12,6 +13,8 @@ const pdf = await jiti.import(`${CWD}/src/tools/pdf-core.ts`);
 const docx = await jiti.import(`${CWD}/src/tools/docx-core.ts`);
 const diff = await jiti.import(`${CWD}/src/tools/diff-core.ts`);
 const text = await jiti.import(`${CWD}/src/tools/text.ts`);
+const execCore = await jiti.import(`${CWD}/src/tools/exec.ts`);
+const tableCore = await jiti.import(`${CWD}/src/tools/table-core.ts`);
 
 let checks = 0;
 function check(name, fn) {
@@ -157,5 +160,107 @@ check("clip keeps head and tail with a marker", () => {
 });
 check("junkRatio ignores clean text", () => assert.equal(text.junkRatio("clean ascii"), 0));
 check("junkRatio flags replacement chars", () => assert.ok(text.junkRatio("\uFFFD\uFFFD\uFFFDabc") > 0.4));
+
+// --- abort semantics ------------------------------------------------------
+await checkAsync("execFileText resolves with aborted flag on a pre-aborted signal", async () => {
+	const controller = new AbortController();
+	controller.abort();
+	const result = await execCore.execFileText("node", ["--version"], 5_000, controller.signal);
+	assert.equal(result.aborted, true);
+	assert.equal(result.code, 130);
+	assert.equal(result.stdout, "");
+});
+
+// --- docx: attribute/nested tables, w:br with attributes -----------------
+check("docxXmlToText handles tables with attributes and nesting", () => {
+	const xml = `<w:body><w:tbl w:id="1"><w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p></w:tc></w:tr><w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tbl></w:body>`;
+	const out = docx.docxXmlToText(xml);
+	assert.ok(out.includes("outer"), `outer text missing: ${out}`);
+	assert.ok(out.includes("inner"), `nested inner text missing: ${out}`);
+});
+check("docxXmlToText converts w:br with attributes", () => {
+	const out = docx.docxXmlToText(`<w:p><w:r><w:t>a</w:t></w:r><w:br w:type="page"/><w:r><w:t>b</w:t></w:r></w:p>`);
+	assert.match(out, /a\nb/);
+});
+check("readZipEntries throws on maxEntryBytes instead of OOM", () => {
+	const zip = makeZip({ "a.txt": "x".repeat(5000) });
+	assert.throws(() => docx.readZipEntries(zip, ["a.txt"], 64));
+});
+check("readZipEntries throws on truncated entry data", () => {
+	const zip = makeZip({ "a.txt": "hello" });
+	// Keep local header + name (30 + 5 bytes) but cut the compressed data; EOCD intact.
+	const truncated = Buffer.concat([zip.subarray(0, 38), zip.subarray(zip.length - 22)]);
+	assert.throws(() => docx.readZipEntries(truncated, ["a.txt"]), /truncated|zip/i);
+});
+
+// --- table decoding -------------------------------------------------------
+// 0xC4E3 0xBAC3 = "你好", 0xD6D0 0xCEC4 = "中文" in GBK/936; invalid UTF-8.
+const GBK_BYTES = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x2c, 0x31, 0x0a, 0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x32, 0x0a]);
+check("decodeText auto-detects GBK when allowed", () => {
+	const decoded = tableCore.decodeText(GBK_BYTES, { allowGbkFallback: true });
+	assert.equal(decoded.encoding, "gb18030");
+	assert.equal(decoded.autoDetected, true);
+	assert.equal(decoded.replacementRatio, 0);
+	assert.equal(decoded.text, "你好,1\n中文,2\n");
+});
+check("decodeText falls back to lossy UTF-8 when GBK is not allowed", () => {
+	const decoded = tableCore.decodeText(GBK_BYTES, { allowGbkFallback: false });
+	assert.equal(decoded.encoding, "utf-8");
+	assert.ok(decoded.replacementRatio > 0);
+});
+check("decodeText honours an explicit gb18030 encoding", () => {
+	const decoded = tableCore.decodeText(GBK_BYTES, { encoding: "gb18030" });
+	assert.equal(decoded.encoding, "gb18030");
+	assert.equal(decoded.autoDetected, undefined);
+	assert.equal(decoded.text, "你好,1\n中文,2\n");
+});
+check("parseDelimited supports standalone CR line endings", () => {
+	assert.deepEqual(tableCore.parseDelimited("a,b\rc,d\r", ","), [["a", "b"], ["c", "d"]]);
+});
+
+// --- pdf: discrete page groups -------------------------------------------
+check("groupContiguousPages groups consecutive pages", () => {
+	assert.deepEqual(pdf.groupContiguousPages([1, 2, 5, 10, 11]), [[1, 2], [5], [10, 11]]);
+});
+
+/** Minimal multi-page PDF builder (no external tools needed). */
+function makeSimplePdf(pageTexts) {
+	const objs = [];
+	objs[1] = "<< /Type /Catalog /Pages 2 0 R >>";
+	const kids = pageTexts.map((_, index) => `${4 + index * 2} 0 R`).join(" ");
+	objs[2] = `<< /Type /Pages /Kids [${kids}] /Count ${pageTexts.length} >>`;
+	objs[3] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+	for (let index = 0; index < pageTexts.length; index++) {
+		const pageObj = 4 + index * 2;
+		const contentObj = pageObj + 1;
+		objs[pageObj] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObj} 0 R >>`;
+		const stream = `BT /F1 12 Tf 72 720 Td (${pageTexts[index]}) Tj ET`;
+		objs[contentObj] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+	}
+	let out = "%PDF-1.4\n";
+	const offsets = [];
+	for (let index = 1; index < objs.length; index++) {
+		offsets[index] = out.length;
+		out += `${index} 0 obj\n${objs[index]}\nendobj\n`;
+	}
+	const xrefOffset = out.length;
+	out += `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+	for (let index = 1; index < objs.length; index++) out += `${String(offsets[index]).padStart(10, "0")} 00000 n \n`;
+	out += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+	return Buffer.from(out, "latin1");
+}
+
+await checkAsync("extractPdfText handles discrete pages without over-extraction", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-ops-pdf-"));
+	const file = path.join(dir, "discrete.pdf");
+	writeFileSync(file, makeSimplePdf(["alpha one", "beta --- page 99 ---", "gamma three"]));
+	const result = await pdf.extractPdfText(file, [1, 2]);
+	assert.equal(result.backend, "pdftotext");
+	// The literal "--- page 99 ---" in the body must not inflate the observed count.
+	assert.equal(result.observedPages, 2);
+	assert.match(result.text, /alpha one/);
+	assert.match(result.text, /beta/);
+	assert.ok(!result.text.includes("gamma three"), "page 3 must not leak into a [1,2] request");
+});
 
 console.log(`tools.test.mjs: ${checks} checks passed`);

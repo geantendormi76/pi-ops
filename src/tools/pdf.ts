@@ -33,7 +33,7 @@ export function registerReadPdf(pi: ExtensionAPI): void {
 			layout: Type.Optional(Type.Boolean({ description: "Keep visual layout with spaces (default true; false reflows text)" })),
 			max_chars: Type.Optional(Type.Number({ description: `Output budget (default ${DEFAULT_MAX_CHARS})` })),
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const cwd = ctx.cwd ?? process.cwd();
 			const resolved = path.isAbsolute(params.path) ? params.path : path.resolve(cwd, params.path);
 			const maxChars = Math.max(2000, Math.floor(params.max_chars ?? DEFAULT_MAX_CHARS));
@@ -67,7 +67,7 @@ export function registerReadPdf(pi: ExtensionAPI): void {
 
 			let result: Awaited<ReturnType<typeof extractPdfText>>;
 			try {
-				result = await extractPdfText(resolved, pages, params.layout !== false);
+				result = await extractPdfText(resolved, pages, params.layout !== false, signal);
 			} catch (error) {
 				return { content: [{ type: "text" as const, text: `${params.path}: ${error instanceof Error ? error.message : String(error)}` }], details: { error: "no-backend" } };
 			}
