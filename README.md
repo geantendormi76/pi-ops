@@ -1,6 +1,6 @@
 # pi-ops — 让 pi 在 Windows 上不再当 Linux 用
 
-仓库：https://github.com/geantendormi76/pi-ops ｜ 测试：`npm test`（26 条守卫 + 35 条工具）
+仓库：https://github.com/geantendormi76/pi-ops ｜ 测试：`npm test`（guard 36 / tools 46 / parity 28 / smoke OK）
 
 pi 的 `bash` 工具在 Windows 上走的是 Git bash（MSYS2），而模型默认会输出 Linux 习惯的命令：
 `sudo apt-get install`、`systemctl restart`、`python3`、`/home/user/...`。每一条都会失败一次，
@@ -29,26 +29,54 @@ C:/dev/pi-ops/
 ├── src/tools/pdf-core.ts  pdftotext / pypdf 调用、页码解析与标注（无 SDK 依赖，可单测）
 ├── src/tools/docx.ts      read_docx 工具（薄壳）
 ├── src/tools/docx-core.ts 纯 JS 解 zip + WordprocessingML → 文本
+├── src/tools/table.ts     read_table 工具（薄壳）
+├── src/tools/table-core.ts 编码检测（含 gb18030 回退）、RFC 4180 解析、行分页
 ├── src/tools/diff.ts      diff_files 工具（薄壳）
 ├── src/tools/diff-core.ts git diff 调用、HEAD 快照、hunk 统计
-├── src/tools/exec.ts      execFile 封装（argv 数组，永不过 shell）
+├── src/tools/exec.ts      execFile 封装（argv 数组，永不过 shell；支持 AbortSignal）
 ├── src/tools/text.ts      输出预算裁剪与乱码比例检测
-├── test/guard.test.mjs   26 条守卫回归测试：node test/guard.test.mjs
-├── test/tools.test.mjs   35 条工具测试：node test/tools.test.mjs
-└── test/make-fixtures.mjs 生成 docx/pdf 二进制测试样本（无外部依赖）
+├── test/_loader.mjs       测试加载助手：动态解析仓库根与 jiti/typebox，去除个人路径硬编码
+├── test/guard.test.mjs    36 条守卫回归测试：node test/guard.test.mjs
+├── test/tools.test.mjs    46 条工具测试：node test/tools.test.mjs
+├── test/parity.test.mjs   28 条真实工具对等测试（registerTool 假宿主直调）
+├── test/smoke.test.mjs    入口冒烟 + ShellMode 裁剪 + 探测失败降级回归
+└── test/make-fixtures.mjs 生成 docx 二进制测试样本（无外部依赖）
 ```
+
+## v0.4.0 核心改进
+
+- **动态 Shell 模式识别**：按 `pi.getActiveTools()` 判定 `pwsh-only` / `bash-only` / `dual` / `none`，
+  系统提示段与守卫文案按实裁剪（不再硬编码 `pwsh 7`，用探测到的真实版本；提示段不含易变时间戳，
+  保护 KV prefix cache）。`ACTIVATE` 仍只激活 `powershell/grep/find/ls`，绝不自动开启 `bash`。
+- **共享宿主防呆规则**：`inspectBash` 与 `inspectPowerShell` 共用同一份宿主事实拦截（`apt/brew` 等包管理器、
+  `systemctl` 等 systemd 工具、`python3` 假壳、`make/gcc/cmake` 工具链、`docker`、POSIX 路径、
+  `xdg-open` 改写——bash 侧 `cmd //c start ""`、powershell 侧 `Start-Process`；`sudo` 两侧均剥离并给出英文提示）。
+  无 `bash` 工具的会话里，Unix 工具拦截只给 PowerShell 原生替代，不再诱导 `bash` 工具。
+- **`read_table`**：中文环境（探测 ACP 936 或系统 locale/LANG 为 `zh`）且字节无 NUL 时，严格 UTF-8 解码失败后
+  自动用 Node 内置 `gb18030` 重试，成功则标注 `(auto-detected)`；新增可选 `encoding` 参数（`auto`/`utf-8`/
+  `gb18030`/`utf-16le`/`utf-16be`，非法值返回结构化错误）；行分隔支持独立 `\r`（老式 Mac CSV）。
+- **`read_many`**：正文补齐真实 1-based 行号；`max_bytes` 改为真正的有界读取（`open` + `handle.read`，
+  不再全量读入内存，capped 时标注 `capped at N bytes` 与 `of M+`）；支持 `AbortSignal`。
+- **`read_pdf`**：离散页码按连续区间分组提取（`[1,10]` 不再误抽 2–9 页）；从 `git --exec-path` 自动发现
+  `pdftotext`（兼容 D 盘/便携版 Git）；`observedPages` 按真实 `\f` 结构计数；支持 `AbortSignal`。
+- **`read_docx`**：ZIP 记录边界校验 + 单条目解压上限（防压缩炸弹），ZIP64 明确拒绝；支持带属性与嵌套的
+  `<w:tbl>`、带属性的 `<w:br>`/`<w:tab>`。
+- **`diff_files`**：可预览尚不存在的新文件（空基线，输出全 `+` diff 并标注 `new file`）；临时文件经
+  `try/finally` 在任何路径下都清理；支持 `AbortSignal`。
+- **测试可移植**：`test/_loader.mjs` 去除全部个人路径硬编码（jiti/typebox 按 环境变量 → 标准模块解析 →
+  `~/.pi/agent/install/releases` 版本目录降序探测 三级解析），任何机器 clone 后 `npm test` 即可运行。
 
 ## 安装 / 卸载
 
 ```bash
-pi install git:github.com/geantendormi76/pi-ops@v0.3.1   # 任意机器（推荐，锁版本）
+pi install git:github.com/geantendormi76/pi-ops@v0.4.0   # 任意机器（推荐，锁版本）
 pi install git:github.com/geantendormi76/pi-ops          # 跟 main
 pi install C:/dev/pi-ops                                # 本机开发副本（已在 settings.json 里）
 pi list                                                  # 确认已加载
-pi remove git:github.com/geantendormi76/pi-ops@v0.3.1
+pi remove git:github.com/geantendormi76/pi-ops@v0.4.0
 ```
 
-包本身已经是可发布形态（v0.3.1、MIT、`files` 白名单、`publishConfig.access=public`，`npm pack` 19 文件 / 31 kB），
+包本身已经是可发布形态（v0.4.0、MIT、`files` 白名单、`publishConfig.access=public`，`npm pack` 19 文件 / 39.5 kB），
 只是**暂未发布到 npm**（`pi-ops` 这个名字在 registry 上还空着）：需要时先 `npm login`，再
 `npm publish --access public`，之后 `pi install npm:pi-ops` 即可。
 
@@ -74,7 +102,7 @@ pi remove git:github.com/geantendormi76/pi-ops@v0.3.1
 | --- | --- | --- |
 | `read_pdf` | 优先 `pdftotext`（Xpdf 4.06，随 Git for Windows 自带）；它**不在 Windows PATH 上**，所以按 `Program Files\Git\mingw64\bin` → `usr\bin` → PATH 的顺序探测并缓存；都找不到才退回 `uv run --with pypdf` | 不需要自己装 poppler、不需要 Python 环境、不需要 OCR |
 | `read_docx` | 纯 Node：自己解析 zip 中央目录 + `inflateRawSync` 解压 `word/document.xml`，再把 WordprocessingML 转文本 | 不需要 Word/LibreOffice，不需要 `unzip` |
-| `read_table` | 纯 Node：BOM 判编码（UTF-8 / UTF-16LE / UTF-16BE）+ RFC 4180 解析（引号内换行、`""` 转义）+ 行分页 | 不需要 `iconv`、不需要 Excel，不会把 GBK 静默解成乱码 |
+| `read_table` | 纯 Node：BOM 判编码（UTF-8 / UTF-16LE / UTF-16BE）+ 中文环境下严格 UTF-8 失败后自动 gb18030 回退 + RFC 4180 解析（引号内换行、`""` 转义、独立 `\r` 行尾）+ 行分页 | 不需要 `iconv`、不需要 Excel，不会把 GBK 静默解成乱码 |
 | `diff_files` | `git diff --no-index`，失败退回 `diff -u`；只传 `a` 时用 `git show HEAD:<file>` 取基线 | 不需要手写 `git diff` 管道 |
 | `read_many` | 一次读多个文件，行号 + 共享字符预算，跳过二进制 | 不需要 `cat a; cat b; cat c` 串行往返 |
 
@@ -94,8 +122,10 @@ diff_files { a: "src/x.ts", content: "<新内容>" }                 # 写入前
 共同约定：输出有字符预算（默认 pdf/table 40k、diff 20k），超了会保留头尾并提示如何收窄；
 失败信息本身是可执行的下一步（文件缺失 / 不是 docx / HEAD 里没有该文件 / 扫描件无文本层）。
 
-测试样本是仓库内生成的：`node test/make-fixtures.mjs` 用 Node 现场拼出 deflate 压缩的 docx
-与最小 PDF，再由 `test/tools.test.mjs` 断言真实提取结果（含中文、表格、`<w:delText>` 修订删除）。
+测试样本是仓库内生成的：`node test/make-fixtures.mjs` 用 Node 现场拼出 deflate 压缩的 docx；
+`test/fixtures/sample.pdf` 是仓库既有的两页二进制样本（git 追踪）；离散页码测试另用
+`test/tools.test.mjs` 内存构造的最小多页 PDF。测试断言真实提取结果（含中文、表格、
+`<w:delText>` 修订删除、离散页码、GBK 字节）。
 
 ## 与 t-auto/dsh-ops 的逐项对齐（已用测试验证）
 
@@ -124,8 +154,9 @@ dsh-ops 的工具契约来自 `src/capabilities/documents.ts` 与 `src/capabilit
 - **docx 表格不带 `[table/row/cell]` 坐标**：渲染成 `单元格 | 单元格` 更省 token；需要坐标时用 `include_headers` + 原文段落定位。
 - **`read_many` 是 pi-ops 新增**：dsh-ops 没有等价的批量读，它的 `read_files` 是单文件。
 
-回归范围：`npm test` 跑 guard（26 项）、工具核心（35 项）、真实工具对等（19 项，通过 `registerTool` 假宿主直调）、
-入口冒烟（6 个工具/1 命令/3 事件）。
+回归范围：`npm test` 跑 guard（36 项，含 PowerShell 宿主规则对等）、工具核心（46 项）、
+真实工具对等（28 项，通过 `registerTool` 假宿主直调）、入口冒烟（6 个工具/1 命令/3 事件，
+含 ShellMode 动态裁剪与探测失败降级回归）。测试路径全部由 `test/_loader.mjs` 动态解析，无个人硬编码。
 
 ## 与 t-auto/dsh-ops 的关系
 
