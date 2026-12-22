@@ -15,6 +15,7 @@ const diff = await jiti.import(`${CWD}/src/tools/diff-core.ts`);
 const text = await jiti.import(`${CWD}/src/tools/text.ts`);
 const execCore = await jiti.import(`${CWD}/src/tools/exec.ts`);
 const tableCore = await jiti.import(`${CWD}/src/tools/table-core.ts`);
+const probe = await jiti.import(`${CWD}/src/probe.ts`);
 
 let checks = 0;
 function check(name, fn) {
@@ -261,6 +262,49 @@ await checkAsync("extractPdfText handles discrete pages without over-extraction"
 	assert.match(result.text, /alpha one/);
 	assert.match(result.text, /beta/);
 	assert.ok(!result.text.includes("gamma three"), "page 3 must not leak into a [1,2] request");
+});
+
+// --- bash probe (Windows WSL stub mojibake) -----------------------------
+// System32\bash.exe with no WSL distro exits non-zero and prints UTF-16LE
+// Chinese text; decoded as UTF-8 it keeps \u0000/\uFFFD noise characters.
+check("parseBashProbe treats failing WSL stub output as unavailable", () => {
+	const mojibake = "\u001b[Table\uFFFD\u0000\u8f6c\u7801 \u0000 \uFFFD \u0000\uFFFD";
+	assert.deepEqual(probe.parseBashProbe(mojibake, 1), { bashKind: "unavailable", bashVersion: "" });
+	// Same noise but even with exit 0 it must not be trusted.
+	assert.deepEqual(probe.parseBashProbe(mojibake, 0), { bashKind: "unavailable", bashVersion: "" });
+	assert.deepEqual(probe.parseBashProbe("", 1), { bashKind: "unavailable", bashVersion: "" });
+});
+check("parseBashProbe parses a healthy Git bash", () => {
+	assert.deepEqual(probe.parseBashProbe("MINGW64_NT-10.0\n5.2.37(1)-release", 0), {
+		bashKind: "Git bash (MSYS2)",
+		bashVersion: "5.2.37(1)-release",
+	});
+});
+check("formatFacts marks unavailable bash without claiming coreutils", () => {
+	const baseFacts = {
+		osVersion: "10.0.26200.0",
+		arch: "x64",
+		uiLocale: "zh-CN",
+		ansiCodePage: "936",
+		bashVersion: "",
+		bashKind: "unavailable",
+		pwshVersion: "7.6.7",
+		pwshPath: "C:/Program Files/PowerShell/pwsh.exe",
+		tools: { git: "2.55.0" },
+		missing: [],
+		stubs: [],
+		drives: ["C:"],
+		wslDistros: [],
+		home: "C:/Users/test",
+		cwdHint: "C:/dev/proj",
+		probedAt: "2026-01-01T00:00:00.000Z",
+	};
+	const out = probe.formatFacts(baseFacts);
+	assert.match(out, /bash tool: unavailable/);
+	assert.doesNotMatch(out, /POSIX coreutils present/);
+	assert.match(out, /no working Git bash on PATH; WSL has no distro/);
+	const withDistros = probe.formatFacts({ ...baseFacts, wslDistros: ["Ubuntu"] });
+	assert.match(withDistros, /bash tool: unavailable \(no working Git bash found\)/);
 });
 
 console.log(`tools.test.mjs: ${checks} checks passed`);

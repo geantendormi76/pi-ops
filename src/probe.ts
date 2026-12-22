@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 
 /** Which shells the current session actually has active. */
 export type ShellMode = "pwsh-only" | "bash-only" | "dual" | "none";
@@ -29,6 +31,16 @@ function exec(cmd: string, args: string[], timeout = 6000, encoding: BufferEncod
 	return new Promise((resolve) => {
 		execFile(cmd, args, { timeout, windowsHide: true, encoding, maxBuffer: 2 << 20 }, (error, stdout) => {
 			resolve(error && !stdout ? "" : String(stdout ?? "").trim());
+		});
+	});
+}
+
+/** Like `exec()` but also reports the exit code; needed to detect failing stubs that still write output. */
+function execWithStatus(cmd: string, args: string[], timeout = 6000, encoding: BufferEncoding = "utf8"): Promise<{ stdout: string; code: number }> {
+	return new Promise((resolve) => {
+		execFile(cmd, args, { timeout, windowsHide: true, encoding, maxBuffer: 2 << 20 }, (error, stdout, stderr) => {
+			const code = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : 1) : 0;
+			resolve({ stdout: String(stdout ?? "").trim() || String(stderr ?? "").trim(), code });
 		});
 	});
 }
@@ -76,25 +88,85 @@ function classifyBash(kernel: string, version: string): string {
 	return version ? "bash" : "unknown";
 }
 
+/**
+ * Turn raw `uname -s; printf "%s" "$BASH_VERSION"` output into bash facts.
+ * `System32\bash.exe` is the WSL entry point: with no distro it exits non-zero and
+ * emits UTF-16LE Chinese text, which decodes as \u0000/\uFFFD noise under UTF-8 —
+ * those bytes, a non-zero exit, or empty output all mean "no working bash".
+ */
+export function parseBashProbe(stdout: string, code: number): { bashKind: string; bashVersion: string } {
+	if (code !== 0 || !stdout || stdout.includes("\u0000") || stdout.includes("\uFFFD")) {
+		return { bashKind: "unavailable", bashVersion: "" };
+	}
+	const [kernel = "", version = ""] = stdout.split(/\r?\n/);
+	const trimmedVersion = version.trim();
+	// Only accept a numeric major.minor so random banner text is never taken as a version.
+	const bashVersion = /^\d+\.\d+/.test(trimmedVersion) ? trimmedVersion : "";
+	const bashKind = classifyBash(kernel.trim(), bashVersion);
+	if (bashKind === "unknown" && bashVersion === "") return { bashKind: "unavailable", bashVersion: "" };
+	return { bashKind, bashVersion };
+}
+
+const BASH_PROBE_CMD = 'uname -s; printf "%s" "$BASH_VERSION"';
+
+/**
+ * Locate real Git bash installs. `git --exec-path` points into the Git install
+ * (e.g. `.../Git/mingw64/libexec/git-core`); walking up its parents finds
+ * `<gitRoot>/bin/bash.exe` without hardcoding the install location.
+ */
+async function gitBashCandidates(): Promise<string[]> {
+	const candidates: string[] = [];
+	const execPath = (await exec("git", ["--exec-path"], 3000)).trim();
+	if (execPath) {
+		let dir = path.resolve(execPath);
+		for (let depth = 0; depth < 6; depth++) {
+			const candidate = path.join(dir, "bin", "bash.exe");
+			if (!candidates.includes(candidate) && existsSync(candidate)) candidates.push(candidate);
+			const parent = path.dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	}
+	const programFiles = process.env["ProgramFiles"] ?? "C:\\Program Files";
+	candidates.push(path.join(programFiles, "Git", "bin", "bash.exe"));
+	const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+	candidates.push(path.join(programFilesX86, "Git", "bin", "bash.exe"));
+	const localAppData = process.env["LOCALAPPDATA"];
+	if (localAppData) candidates.push(path.join(localAppData, "Programs", "Git", "bin", "bash.exe"));
+	return candidates;
+}
+
+/** Probe PATH `bash` first; on a failing WSL stub, fall back to known Git bash locations. */
+async function probeBash(): Promise<{ bashKind: string; bashVersion: string }> {
+	const status = await execWithStatus("bash", ["-c", BASH_PROBE_CMD]);
+	const parsed = parseBashProbe(status.stdout, status.code);
+	if (parsed.bashKind !== "unavailable") return parsed;
+	for (const candidate of await gitBashCandidates()) {
+		const candidateStatus = await execWithStatus(candidate, ["-c", BASH_PROBE_CMD], 4000);
+		const candidateParsed = parseBashProbe(candidateStatus.stdout, candidateStatus.code);
+		if (candidateParsed.bashKind !== "unavailable") return candidateParsed;
+	}
+	return { bashKind: "unavailable", bashVersion: "" };
+}
+
 /** Collect host facts. Never throws; missing tools just show up as absent. */
 export async function probeHost(cwd: string): Promise<HostFacts> {
-	const [psOut, bashOut, wslOut] = await Promise.all([
+	const [psOut, bashProbe, wslOut] = await Promise.all([
 		exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT]).then((out) =>
 			out ? out : exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT]),
 		),
-		exec("bash", ["-c", 'uname -s; printf "%s" "$BASH_VERSION"']),
+		probeBash(),
 		// wsl.exe writes UTF-16LE regardless of the console code page.
 		exec("wsl.exe", ["-l", "-q"], 4000, "utf16le"),
 	]);
-	const [bashKernel = "", bashVersion = ""] = bashOut.split(/\r?\n/);
 
 	const facts: HostFacts = {
 		osVersion: "",
 		arch: process.arch === "x64" ? "x64" : process.arch,
 		uiLocale: "",
 		ansiCodePage: "",
-		bashVersion,
-		bashKind: classifyBash(bashKernel, bashVersion),
+		bashVersion: bashProbe.bashVersion,
+		bashKind: bashProbe.bashKind,
 		pwshVersion: "",
 		pwshPath: "",
 		tools: {},
@@ -174,9 +246,13 @@ export function formatFacts(facts: HostFacts, shellMode: ShellMode = "dual"): st
 			const word = version.match(/([vV]?\d[\w.-]*)/);
 			return word ? `${name} ${word[1]}` : name;
 		});
+	const bashLine =
+		facts.bashKind === "unavailable"
+			? `bash tool: unavailable (${facts.wslDistros.length > 0 ? "no working Git bash found" : "no working Git bash on PATH; WSL has no distro"})`
+			: `bash tool: ${facts.bashKind} ${facts.bashVersion} — POSIX coreutils present; \`C:/dev/x\` and \`/c/dev/x\` both resolve`;
 	const lines = [
 		`OS: Windows ${facts.osVersion} (${facts.arch}), UI locale ${facts.uiLocale || "?"}, ANSI/OEM code page ${facts.ansiCodePage || "?"}${facts.ansiCodePage === "936" ? " = GBK, so native .exe output with Chinese text decodes as mojibake in bash" : ""}`,
-		shellMode === "pwsh-only" ? "" : `bash tool: ${facts.bashKind} ${facts.bashVersion} — POSIX coreutils present; \`C:/dev/x\` and \`/c/dev/x\` both resolve`,
+		shellMode === "pwsh-only" ? "" : bashLine,
 		shellMode === "bash-only" ? "" : `powershell tool: pwsh ${facts.pwshVersion || "MISSING"}${facts.pwshPath ? ` (${facts.pwshPath})` : ""}`,
 		`Available CLIs: ${have.join(", ") || "none detected"}`,
 		facts.stubs.length ? `Broken stubs (present, exit non-zero): ${facts.stubs.join(", ")}` : "",
