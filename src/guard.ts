@@ -195,7 +195,7 @@ const PS_NAMESPACES = new Set(["env", "script", "global", "local", "private", "u
 
 /** PowerShell built-in and automatic variables; referencing these is always legitimate. */
 const BUILTIN_PS_VARS = new Set([
-	"LASTEXITCODE", "PID", "PWD", "HOME", "NULL", "TRUE", "FALSE", "PSITEM", "PSSENDERINFO", "PSCMDLET",
+	"_", "LASTEXITCODE", "PID", "PWD", "HOME", "NULL", "TRUE", "FALSE", "PSITEM", "PSSENDERINFO", "PSCMDLET",
 	"PSSCRIPTROOT", "PSVERSIONTABLE", "PSCOMMANDPATH", "PSBOUNDPARAMETERS", "PSDEFAULTPARAMETERVALUES",
 	"PSSTYLE", "PSCULTURE", "PSUICULTURE", "OFS", "INPUT", "ARGS", "MATCHES", "ERROR", "STACKTRACE", "THIS",
 	"PROFILE", "HOST", "SHELLID", "EXECUTIONCONTEXT", "MYINVOCATION", "ISWINDOWS", "ISLINUX", "ISMACOS",
